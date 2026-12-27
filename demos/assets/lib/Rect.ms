@@ -141,7 +141,7 @@ Rect.union = function(other)
 end function
 
 Rect.relativeTo = function(other)
-	return Rect.MakeXYWH(self.x + other.x, self.maxY + other.y,
+	return Rect.MakeXYWH(self.x + other.x, self.y + other.y,
 	  self.width, self.height)
 end function
 
@@ -297,6 +297,12 @@ runUnitTests = function
 	r34 = r32.union(r33)
 	qa.assert r34.x == 10 and r34.y == 10
 	qa.assert r34.maxX == 60 and r34.maxY == 60
+
+	// Test relativeTo
+	r35 = Rect.MakeXYWH(10, 20, 30, 40)
+	r36 = r35.relativeTo(Rect.MakeXYWH(100, 200, 500, 600))
+	qa.assert r36.x == 110 and r36.y == 220
+	qa.assert r36.width == 30 and r36.height == 40
 
 	print "All unit tests passed."
 end function

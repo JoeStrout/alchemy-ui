@@ -283,8 +283,17 @@ RenderContext.MakeFromResData = function(data, dirPath)
 	end for
 
 	rc.colors = data.colors
-	
+
 	return rc
+end function
+
+// Get an actual color, given either the name of a theme color (like
+// "weakText") or a literal color (like "#CCCCCC").  If color is null,
+// then use the default instead.
+RenderContext.findColor = function(color, default)
+	if color == null then color = default
+	if self.colors.hasIndex(color) then return self.colors[color]
+	return color
 end function
 
 //----------------------------------------------------------------------
@@ -293,6 +302,7 @@ end function
 Control = new Rect
 Control.name = "Control"
 Control.sourceFrame = null
+Control.box = null  // layout Box that positions this control, if any
 
 Control.Make = function(name, bounds)
 	noob = new self
@@ -321,8 +331,29 @@ end function
 
 Control.captureMouse = null
 
-//----------------------------------------------------------------------
+Control.moveToBox = function
+	// Update our bounds from our layout box.  Call this after resolving
+	// the layout.  Edges are rounded to whole units, so that things stay
+	// crisp, and neighbors that share an edge still meet exactly.
+	b = self.box
+	self.setXYMaxXMaxY round(b.left), round(b.top), round(b.right), round(b.bottom)
+end function
 
+//----------------------------------------------------------------------
+// Panel: a plain rectangular area with a background color and a border,
+// normally used behind other controls.
+Panel = new Control
+Panel.name = "Panel"
+Panel.color = null        // theme color name or literal color; default "panel"
+Panel.borderColor = null  // same; default "panelBorder"
+
+Panel.render = function(context)
+	destR = self.relativeTo(context.root)
+	rl.DrawRectangle destR.x, destR.y, destR.width, destR.height,
+	  context.findColor(self.color, "panel")
+	rl.DrawRectangleLines destR.x, destR.y, destR.width, destR.height,
+	  context.findColor(self.borderColor, "panelBorder")
+end function
 
 //----------------------------------------------------------------------
 // PushButton: a control that the user can press to invoke some event.
@@ -368,12 +399,11 @@ StaticText = new Control
 StaticText.name = "StaticText"
 StaticText.text = "Text goes here"
 StaticText.font = "System"
-StaticText.color = null  // specify to override standard theme colors
+StaticText.color = null  // theme color name or literal color; default "text"
 
 StaticText.render = function(context)
 	destR = self.relativeTo(context.root)
-	color = self.color
-	if not color then color = context.colors.text
+	color = context.findColor(self.color, "text")
 	font = context.fonts[self.font]
 	font.print self.text, destR.x, destR.y, font.defaultSize, color
 end function
@@ -388,6 +418,47 @@ Spinner.render = function(context)
 	destR = self.relativeTo(context.root)
 	frameNum = floor(time * 16) % 8
 	context.sourceFrames["Spinner_" + frameNum].render destR
+end function
+
+//----------------------------------------------------------------------
+// Creating controls from a Layout (see layout.ms)
+
+// Standard control classes, by the name used for them in a layout file:
+controlClasses = {
+	"Panel": Panel,
+	"PushButton": PushButton,
+	"StaticText": StaticText,
+	"Spinner": Spinner,
+}
+
+// Box specs that are about layout, and so are not copied to the control:
+_layoutSpecs = "class parent left right center width top bottom middle height".split
+
+// Create a control for each box in the given layout that has a "class".
+// This may be a standard control, or one in extraClasses (a map of
+// name:class).  All specs not related to layout (text, color, etc.) are
+// copied to the control.  Returns a list of controls, in drawing order.
+// After resolving the layout, call moveToBox on each one.
+MakeControls = function(layout, extraClasses=null)
+	result = []
+	for box in layout.boxes
+		if not box.specs.hasIndex("class") then continue
+		className = box.specs["class"]
+		if extraClasses and extraClasses.hasIndex(className) then
+			ctlClass = extraClasses[className]
+		else
+			qa.assert controlClasses.hasIndex(className),
+			  "unknown control class " + className + " in " + box.fullName
+			ctlClass = controlClasses[className]
+		end if
+		ctl = ctlClass.Make(box.fullName)
+		ctl.box = box
+		for kv in box.specs
+			if _layoutSpecs.indexOf(kv.key) == null then ctl[kv.key] = kv.value
+		end for
+		result.push ctl
+	end for
+	return result
 end function
 
 test = function

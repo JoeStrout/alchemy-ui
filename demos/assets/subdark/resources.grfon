@@ -55,6 +55,9 @@ fonts: {
 }
 colors: {
 	background: #444444
+	panel: #383838
+	panelHeader: #484848
+	panelBorder: #202020
 	text: #EEEEEE
 	strongText: #FFFFFF
 	weakText: #CCCCCC

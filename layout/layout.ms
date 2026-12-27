@@ -71,6 +71,34 @@ Layout.newBox = function(name, parent, index)
 	return box
 end function
 
+// Add constants and boxes from a map, such as a parsed GRFON layout file.
+// Each entry that is itself a map defines a box (whose optional "parent"
+// must already be defined, and defaults to the root box); any other entry
+// defines a constant.  Call this after creating the root box.
+Layout.addFromData = function(data)
+	for kv in data
+		if kv.value isa map then
+			parent = self.root
+			if kv.value.hasIndex("parent") then
+				parentName = kv.value.parent
+				if not self.boxByName.hasIndex(parentName) then
+					print "ERROR: undefined parent " + parentName + " in " + kv.key
+					exit
+				end if
+				parent = self.boxByName[parentName]
+			end if
+			box = self.newBox(kv.key, parent)
+			for spec in kv.value
+				box.specs[spec.key] = spec.value
+			end for
+		else
+			value = kv.value
+			if value isa string then value = eval.eval(value)
+			self.constants[kv.key] = value
+		end if
+	end for
+end function
+
 Layout.boxHit = function(point)
 	// iterate.boxByName backwards, on the assumption that the later
 	//.boxByName are the ones more "on top"
@@ -221,6 +249,7 @@ Layout.resolve = function
 	// Set up eval lookupFunc
 	eval.vars = {}
 	layout = self
+	context = null  // box whose spec is being evaluated
 	eval.lookupFunc = function(ident)
 		if layout.constants.hasIndex(ident) then return layout.constants[ident]
 
@@ -370,10 +399,10 @@ Layout.resolve = function
 			if spec isa number then
 				node.box._local[node.prop] = spec
 			else 
-				globals.context = node.box
+				context = node.box
 				processed = self.preprocess(spec, node.box)
 				node.box._local[node.prop] = eval.eval(processed)
-				globals.context = null
+				context = null
 			end if
 		end if
 	end for
