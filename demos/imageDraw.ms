@@ -4,6 +4,8 @@
 //	slice: stretches a center portion, between two fixed side portions
 
 rl = raylib
+rl.SetConfigFlags rl.FLAG_WINDOW_HIGHDPI + rl.FLAG_WINDOW_RESIZABLE
+rl.InitWindow
 rl.SetTraceLogLevel rl.LOG_WARNING
 
 import "grfon"

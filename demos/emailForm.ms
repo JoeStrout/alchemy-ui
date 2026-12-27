@@ -4,6 +4,8 @@
 
 rl = raylib
 rl.SetTraceLogLevel rl.LOG_WARNING
+rl.SetConfigFlags rl.FLAG_WINDOW_HIGHDPI + rl.FLAG_WINDOW_RESIZABLE
+rl.InitWindow
 
 // Standard MiniScript libs:
 import "mapUtil"
