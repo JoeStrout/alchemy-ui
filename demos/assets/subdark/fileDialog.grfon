@@ -1,0 +1,95 @@
+// Layout for the FileDialog class in fileDialog.ms.  (NameLabel and NameField
+// are used only when saving.)
+
+dialogWidth: 640
+dialogHeight: 450
+margin: 20
+gap: 12
+fieldH: 26
+smallTextH: 14
+btnW: 100
+btnH: 32
+
+PathField: {
+	class: EditField
+	left: margin
+	right: UpButton.left - gap/2
+	top: margin
+	height: fieldH
+}
+
+UpButton: {
+	class: IconButton
+	right: right - margin
+	width: 30
+	top: PathField.top
+	height: fieldH
+	icon: up
+}
+
+Places: {
+	class: PlacesList
+	left: margin
+	width: 130
+	top: PathField.bottom + gap
+	bottom: okBtn.top - gap * 1.5
+}
+
+FileHeader: {
+	class: FileHeader
+	left: Places.right + gap
+	right: right - margin
+	top: Places.top
+	height: 22
+}
+
+Files: {
+	class: FileList
+	left: FileHeader.left
+	right: FileScroll.left + 1
+	top: FileHeader.bottom - 1
+	bottom: Places.bottom
+}
+
+FileScroll: {
+	class: ScrollBar
+	right: right - margin
+	width: 15
+	top: Files.top
+	bottom: Files.bottom
+}
+
+NameLabel: {
+	class: StaticText
+	left: margin
+	width: 48
+	middle: okBtn.middle
+	height: smallTextH
+	font: SmallSystem
+	text: Name\:
+}
+
+NameField: {
+	class: EditField
+	left: NameLabel.right
+	right: cancelBtn.left - gap * 2
+	middle: okBtn.middle
+	height: fieldH
+}
+
+okBtn: {
+	class: PushButton
+	right: right - margin
+	width: btnW
+	bottom: bottom - margin
+	height: btnH
+}
+
+cancelBtn: {
+	class: PushButton
+	right: okBtn.left - gap
+	width: btnW
+	top: okBtn.top
+	height: btnH
+	caption: Cancel
+}

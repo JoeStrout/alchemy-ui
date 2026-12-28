@@ -1,0 +1,52 @@
+// Layout for alchemyUI.Alert.
+
+dialogWidth: 480
+dialogHeight: 220
+margin: 20
+gap: 12
+btnW: 100
+btnH: 32
+
+MessageText: {
+	class: StaticText
+	left: margin
+	right: right - margin
+	top: margin
+	height: 52  // (room for two lines)
+	wrap: 1
+}
+
+DetailsText: {
+	class: StaticText
+	left: margin
+	right: right - margin
+	top: MessageText.bottom + gap
+	height: 36
+	font: SmallSystem
+	color: weakText
+	wrap: 1
+}
+
+okBtn: {
+	class: PushButton
+	right: right - margin
+	width: btnW
+	bottom: bottom - margin
+	height: btnH
+}
+
+cancelBtn: {
+	class: PushButton
+	right: okBtn.left - gap
+	width: btnW
+	top: okBtn.top
+	height: btnH
+}
+
+otherBtn: {
+	class: PushButton
+	left: margin
+	width: 140
+	top: okBtn.top
+	height: btnH
+}

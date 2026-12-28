@@ -7,10 +7,12 @@
 import "mapUtil"
 import "grfon"
 import "Rect"
+import "layout"
 import "importUtil"
 ensureImport ["keyMap", "mathUtil"]
 rl = raylib
-rl.SetConfigFlags rl.FLAG_WINDOW_HIGHDPI + rl.FLAG_WINDOW_RESIZABLE
+// (MSAA is antialiasing, which smooths the edges of shapes.)
+rl.SetConfigFlags rl.FLAG_WINDOW_HIGHDPI + rl.FLAG_WINDOW_RESIZABLE + rl.FLAG_MSAA_4X_HINT
 rl.InitWindow
 
 // Image resize methods (applied separately for horizontal and vertical)
@@ -116,6 +118,38 @@ end function
 Font.printCentered = function(s="", x=0, y=0, fontSize=null, color=null)
 	w = self.width(s, fontSize)
 	self.print s, x - w/2, y, fontSize, color
+end function
+
+// Get as much of the start of a string as fits in the given width, with "..."
+// at the end if we had to leave anything out.
+Font.shorten = function(s, maxWidth, fontSize=null)
+	if self.width(s, fontSize) <= maxWidth then return s
+	low = 0
+	high = s.len - 1
+	while low < high
+		mid = ceil((low + high) / 2)
+		if self.width(s[:mid] + "...", fontSize) <= maxWidth then low = mid else high = mid - 1
+	end while
+	return s[:low] + "..."
+end function
+
+// Break a string into lines that fit in the given width, as a list.  (But a
+// single word that's too long is left as it is.)
+Font.wrap = function(s, maxWidth, fontSize=null)
+	result = []
+	line = ""
+	for word in s.split(" ")
+		if line and self.width(line + " " + word, fontSize) > maxWidth then
+			result.push line
+			line = word
+		else if line then
+			line += " " + word
+		else
+			line = word
+		end if
+	end for
+	result.push line
+	return result
 end function
 
 //----------------------------------------------------------------------
@@ -257,12 +291,15 @@ RenderContext.root = Rect.MakeXYWH(0, 0, 960, 640)
 RenderContext.sourceFrames = null
 // all the Fonts in the rources file; map by name:
 RenderContext.fonts = null
+// folder that the theme was loaded from, which also has layouts for standard dialogs:
+RenderContext.dirPath = ""
 
 RenderContext.MakeFromResData = function(data, dirPath)
 	// Given a map of raw data, such as a parsed .grfon file,
 	// build a new RenderContext with all resources loaded.
 	rc = new RenderContext
 	rc.title = data.title
+	rc.dirPath = dirPath
 	rc.atlasTex = rl.LoadTexture(file.child(dirPath, data.atlas))	
 	qa.assert rc.atlasTex
 	atlasScale = data.get("atlasScale", 1)
@@ -316,6 +353,32 @@ RenderContext.setFocus = function(control)
 		control.gainFocus
 	end if
 end function
+
+// Respond to a press of the mouse button, by passing it to whichever of the given
+// controls wants it most (if any).  This also updates the focus.
+RenderContext.pressMouse = function(controls, mouse)
+	bestCtl = null
+	bestScore = 0
+	for ctl in controls
+		score = ctl.canCaptureMouse(self, mouse)
+		if score > bestScore then
+			bestScore = score
+			bestCtl = ctl
+		end if
+	end for
+	// Any press takes the focus away from an edit field (unless it's in that
+	// field).  Do this first, so that it can finish up before anything else.
+	if bestCtl != null and bestCtl.canFocus then
+		self.setFocus bestCtl
+	else
+		self.setFocus null
+	end if
+	if bestCtl != null then bestCtl.captureMouse
+end function
+
+// The Dialog now open, if any.  While there is one, the app should give all input
+// to it, and render it on top of everything else.  See Dialog.
+RenderContext.dialog = null
 
 //----------------------------------------------------------------------
 // Control: a standard Rect subclass that handles rendering and
@@ -403,23 +466,39 @@ end function
 PushButton = new Control
 PushButton.name = "PushButton"
 PushButton.caption = "caption"
+PushButton.enabled = true    // a value, or a function that returns one
 PushButton.trackingMouse = false
 Control.onClick = null  // function called on successful click
+
+// Handle the mouse, if it was pressed on this button.  Returns whether we should
+// be drawn as pressed.
+PushButton._trackPress = function(bounds)
+	if not self.trackingMouse then return false
+	inBounds = bounds.contains(rl.GetMouseX, rl.GetMouseY)
+	if rl.IsMouseButtonReleased then
+		self.trackingMouse = false
+		if inBounds then self.onClick
+		return false
+	end if
+	return inBounds
+end function
+
+PushButton.canCaptureMouse = function(context, xy)
+	if not self.enabled then return 0
+	return super.canCaptureMouse(context, xy)
+end function
 
 PushButton.render = function(context)
 	destR = self.relativeTo(context.root)
 	captionColor = context.colors.buttonCaption
 	src = context.sourceFrames.ButtonMed
-	if self.trackingMouse then
-		inBounds = destR.contains(rl.GetMouseX, rl.GetMouseY)
-		if rl.IsMouseButtonReleased then
-			self.trackingMouse = false
-			if inBounds then self.onClick
-		else if inBounds then
-			src = context.sourceFrames.ButtonMedFlat
-			captionColor = context.colors.buttonPressedCaption
-			destR.offset 0, 1
-		end if
+	if self._trackPress(destR) then
+		src = context.sourceFrames.ButtonMedFlat
+		captionColor = context.colors.buttonPressedCaption
+		destR.offset 0, 1
+	else if not self.enabled then
+		src = context.sourceFrames.ButtonMedFlat
+		captionColor = context.colors.disabledText
 	end if
 	src.render destR
 	font = context.fonts.System
@@ -429,6 +508,44 @@ end function
 
 PushButton.captureMouse = function
 	self.trackingMouse = true
+end function
+
+//----------------------------------------------------------------------
+// IconButton: a small, flat button that shows an icon (see drawIcon).
+IconButton = new PushButton
+IconButton.name = "IconButton"
+IconButton.icon = "up"
+
+IconButton.render = function(context)
+	r = self.relativeTo(context.root)
+	colors = context.colors
+	backColor = colors.panelHeader
+	if self._trackPress(r) then backColor = colors.textSelection
+	iconColor = colors.text
+	if not self.enabled then iconColor = colors.disabledText
+	rl.DrawRectangle r.x, r.y, r.width, r.height, backColor
+	rl.DrawRectangleLines r.x, r.y, r.width, r.height, colors.fieldBorder
+	drawIcon self.icon, r.centerX, r.centerY, iconColor
+end function
+
+// Draw a simple icon, about 14 units wide, centered at the given position:
+// "folder", "document", or "up" (an arrow).
+drawIcon = function(icon, centerX, centerY, color)
+	x = round(centerX) - 7
+	y = round(centerY) - 7
+	if icon == "folder" then
+		rl.DrawRectangle x, y + 2, 6, 3, color
+		rl.DrawRectangle x, y + 4, 14, 8, color
+	else if icon == "document" then
+		rl.DrawRectangleLines x + 2, y, 10, 14, color
+		for lineY in [4, 7, 10]
+			rl.DrawRectangle x + 4, y + lineY, 6, 1, color
+		end for
+	else if icon == "up" then
+		rl.DrawLineEx [x + 7, y + 2], [x + 7, y + 13], 2, color
+		rl.DrawLineEx [x + 7, y + 2], [x + 2, y + 7], 2, color
+		rl.DrawLineEx [x + 7, y + 2], [x + 12, y + 7], 2, color
+	end if
 end function
 
 //----------------------------------------------------------------------
@@ -500,12 +617,211 @@ StaticText.name = "StaticText"
 StaticText.text = "Text goes here"
 StaticText.font = "System"
 StaticText.color = null  // theme color name or literal color; default "text"
+StaticText.align = "left"  // or "center"
+StaticText.wrap = false    // whether to break the text into lines that fit our width
 
 StaticText.render = function(context)
 	destR = self.relativeTo(context.root)
 	color = context.findColor(self.color, "text")
 	font = context.fonts[self.font]
-	font.print self.text, destR.x, destR.y, font.defaultSize, color
+	lines = [self.text]
+	if self.wrap then lines = font.wrap(self.text, destR.width)
+	y = destR.y
+	for line in lines
+		x = destR.x
+		if self.align == "center" then x = round(destR.centerX - font.width(line) / 2)
+		font.print line, x, y, font.defaultSize, color
+		y += round(font.defaultSize * 1.3)
+	end for
+end function
+
+//----------------------------------------------------------------------
+// ScrollBar: a vertical scroll bar.  This is assumed to be the same height as the
+// view that it scrolls.
+ScrollBar = new Control
+ScrollBar.name = "ScrollBar"
+ScrollBar.contentSize = 0   // full height of the content
+ScrollBar.scroll = 0        // how far down the content is scrolled
+ScrollBar.trackingMouse = false
+ScrollBar._newPress = false   // true when there's a mouse press yet to be handled
+ScrollBar._dragOffset = null  // from the mouse to the top of the thumb, if dragging that
+
+ScrollBar.maxScroll = function
+	return mathUtil.max(0, self.contentSize - self.height)
+end function
+
+ScrollBar.scrollTo = function(y)
+	self.scroll = round(mathUtil.clamp(y, 0, self.maxScroll))
+end function
+
+// Scroll no more than needed to show the part of the content with the given top
+// and height.
+ScrollBar.reveal = function(top, height)
+	if self.scroll > top then self.scrollTo top
+	if self.scroll < top + height - self.height then self.scrollTo top + height - self.height
+end function
+
+// Get the bounds of the thumb, given our own bounds on screen.
+ScrollBar._thumb = function(bounds)
+	h = mathUtil.max(24, round(bounds.height * bounds.height / self.contentSize))
+	y = bounds.y + round((bounds.height - h) * self.scroll / self.maxScroll)
+	return Rect.MakeXYWH(bounds.x + 2, y, bounds.width - 4, h)
+end function
+
+ScrollBar.captureMouse = function
+	self.trackingMouse = true
+	self._newPress = true
+end function
+
+ScrollBar._trackMouse = function(bounds)
+	mouseY = rl.GetMouseY
+	thumb = self._thumb(bounds)
+	if self._newPress then
+		self._newPress = false
+		self._dragOffset = null
+		if mouseY < thumb.y then
+			self.scrollTo self.scroll - self.height
+		else if mouseY >= thumb.maxY then
+			self.scrollTo self.scroll + self.height
+		else
+			self._dragOffset = thumb.y - mouseY
+		end if
+	else if self._dragOffset != null then
+		fraction = (mouseY + self._dragOffset - bounds.y) / (bounds.height - thumb.height)
+		self.scrollTo fraction * self.maxScroll
+	end if
+	if not rl.IsMouseButtonDown then self.trackingMouse = false
+end function
+
+ScrollBar.render = function(context)
+	bounds = self.relativeTo(context.root)
+	colors = context.colors
+	rl.DrawRectangle bounds.x, bounds.y, bounds.width, bounds.height, colors.panel
+	rl.DrawRectangleLines bounds.x, bounds.y, bounds.width, bounds.height, colors.fieldBorder
+	self.scrollTo self.scroll  // (in case our size, or that of the content, has changed)
+	if self.maxScroll == 0 then
+		self.trackingMouse = false
+		return
+	end if
+	if self.trackingMouse then self._trackMouse bounds
+	color = colors.fieldBorder
+	if self.trackingMouse and self._dragOffset != null then color = colors.weakText
+	t = self._thumb(bounds)
+	rl.DrawRectangleRounded [t.x, t.y + 2, t.width, t.height - 4], 1, 8, color
+end function
+
+//----------------------------------------------------------------------
+// ListBox: a list of items, one of which may be selected.  By default each item
+// is a string, but subclasses can use anything, by overriding drawItem.
+ListBox = new Control
+ListBox.name = "ListBox"
+ListBox.font = "SmallSystem"
+ListBox.items = []
+ListBox.selected = null    // index of the selected item, if any
+ListBox.rowHeight = 22
+ListBox.scrollBar = null   // the ScrollBar to use, if any
+ListBox.onSelect = null    // function called when the user selects something (or nothing)
+ListBox.onOpen = null      // function called when the user double-clicks an item
+ListBox._newPress = false  // true when there's a mouse press yet to be handled
+ListBox._pressItem = null  // what was last clicked, and when
+ListBox._pressTime = -1
+
+ListBox.drawItem = function(context, item, bounds)
+	font = context.fonts[self.font]
+	font.print item, bounds.x + 8, round(bounds.centerY - font.defaultSize/2), null, context.colors.text
+end function
+
+ListBox.canSelect = function(item)
+	return true
+end function
+
+// Show the given items, with none selected.
+ListBox.setItems = function(items)
+	self.items = items
+	self.selected = null
+	if self.scrollBar != null then self.scrollBar.scroll = 0
+end function
+
+ListBox.selectedItem = function
+	if self.selected == null then return null
+	return self.items[self.selected]
+end function
+
+// Select an item by index (or null for none), and scroll to it.
+ListBox.select = function(index)
+	self.selected = index
+	if index != null and self.scrollBar != null then
+		self.scrollBar.contentSize = self.items.len * self.rowHeight
+		self.scrollBar.reveal index * self.rowHeight, self.rowHeight
+	end if
+	self.onSelect
+end function
+
+// Select the next item up (-1) or down (1) that can be, if any.
+ListBox.moveSelection = function(direction)
+	i = self.selected
+	if i == null then
+		i = -1
+		if direction < 0 then i = self.items.len
+	end if
+	i += direction
+	while 0 <= i < self.items.len
+		if self.canSelect(self.items[i]) then
+			self.select i
+			return
+		end if
+		i += direction
+	end while
+end function
+
+ListBox._scrollY = function
+	if self.scrollBar == null then return 0
+	return self.scrollBar.scroll
+end function
+
+ListBox.captureMouse = function
+	self._newPress = true  // (we need the context to do the rest)
+end function
+
+ListBox._handlePress = function(bounds)
+	self._newPress = false
+	index = floor((rl.GetMouseY - bounds.y + self._scrollY) / self.rowHeight)
+	if index < 0 or index >= self.items.len or not self.canSelect(self.items[index]) then
+		self._pressItem = null
+		self.select null
+		return
+	end if
+	item = self.items[index]
+	now = rl.GetTime
+	isDouble = refEquals(item, self._pressItem) and now - self._pressTime < 0.4
+	self._pressItem = item
+	self._pressTime = now
+	self.select index
+	if isDouble then
+		self._pressItem = null
+		self.onOpen
+	end if
+end function
+
+ListBox.render = function(context)
+	bounds = self.relativeTo(context.root)
+	if self._newPress then self._handlePress bounds
+	if self.scrollBar != null then self.scrollBar.contentSize = self.items.len * self.rowHeight
+	colors = context.colors
+	rl.DrawRectangle bounds.x, bounds.y, bounds.width, bounds.height, colors.fieldBackground
+	rl.DrawRectangleLines bounds.x, bounds.y, bounds.width, bounds.height, colors.fieldBorder
+	scrollY = self._scrollY
+	first = floor(scrollY / self.rowHeight)
+	last = mathUtil.min(floor((scrollY + bounds.height) / self.rowHeight), self.items.len - 1)
+	rl.BeginScissorMode bounds.x + 1, bounds.y + 1, bounds.width - 2, bounds.height - 2
+	for i in range(first, last, 1)
+		r = Rect.MakeXYWH(bounds.x, bounds.y + i * self.rowHeight - scrollY, bounds.width, self.rowHeight)
+		if i == self.selected then
+			rl.DrawRectangle r.x, r.y, r.width, r.height, colors.textSelection
+		end if
+		self.drawItem context, self.items[i], r
+	end for
+	rl.EndScissorMode
 end function
 
 //----------------------------------------------------------------------
@@ -882,6 +1198,7 @@ MenuItem.shortcutLabel = ""    // text to show for the shortcut
 // Raylib codes of any keys (such as Delete) that do the same thing by themselves.
 // These work only when no control has the focus, since it might use them for typing.
 MenuItem.keys = []
+MenuItem.inDialogs = false     // whether the shortcut works while a Dialog is open
 
 // Make an item.  The shortcut may be a character, like "Z", or that with Shift,
 // like "Shift+Z".
@@ -1210,6 +1527,7 @@ MenuBar.handleShortcuts = function(context)
 	if command then keyMap.refresh  // (in case the user has switched keyboard layouts)
 	for menu in self.menus
 		for item in menu.items
+			if context.dialog != null and not item.inDialogs then continue
 			typed = command and item.shortcutTyped
 			if not typed and context.focus == null then typed = item.keyPressed
 			if not typed then continue
@@ -1238,6 +1556,214 @@ MenuBar.renderMenu = function(context)
 end function
 
 //----------------------------------------------------------------------
+// Dialog: a window within the main window, with a title bar the user can drag it
+// by, and controls positioned by a Layout.  It's modal: while a dialog is open,
+// it gets all the input.
+//
+// In the layout, the root box is the area below the title bar, and the constants
+// dialogWidth and dialogHeight are the size of the whole dialog (at first; and
+// if it's resizable, also the smallest it can be).  Buttons named okBtn and
+// cancelBtn close the dialog, as do the Enter and Escape keys.
+//
+// A dialog may open another on top of itself; context.dialog is the top one.
+//
+// On each frame while context.dialog is not null, the app should call its:
+//	track, instead of handling any other mouse input
+//	handleKeys, unless MenuBar.handleShortcuts returns true
+//	render, after rendering everything else
+Dialog = new Control
+Dialog.name = "Dialog"
+Dialog.title = ""
+Dialog.layout = null
+Dialog.controls = null
+Dialog.resizable = false
+Dialog.onOK = null           // function called after the user closes it with OK
+Dialog.onCancel = null       // same, but with Cancel
+Dialog.font = "SmallSystem"  // for the title
+Dialog.titleBarHeight = 28
+Dialog.gripSize = 16         // size of the area to drag, if resizable
+Dialog._context = null       // the RenderContext we're open in, if any
+Dialog._under = null         // the dialog that this one is on top of, if any
+Dialog._dragging = null      // "move", "resize", or null
+Dialog._dragOffset = null    // from the mouse to the corner it's dragging, as [x, y]
+
+// Make a dialog from the given Layout.  See MakeControls for extraClasses.
+Dialog.Make = function(title, layout, extraClasses=null)
+	dialog = super.Make(title)
+	dialog.title = title
+	dialog.layout = layout
+	dialog.width = layout.constants.dialogWidth
+	dialog.height = layout.constants.dialogHeight
+	dialog.controls = MakeControls(layout, extraClasses)
+	for ctl in dialog.controls
+		if ctl.name == "okBtn" then
+			ctl.onClick = function
+				dialog.finish true
+			end function
+		else if ctl.name == "cancelBtn" then
+			ctl.onClick = function
+				dialog.finish false
+			end function
+		end if
+	end for
+	return dialog
+end function
+
+// Get one of our controls by name.
+Dialog.control = function(name)
+	for ctl in self.controls
+		if ctl.name == name then return ctl
+	end for
+	qa.assert false, "no control named " + name + " in dialog " + self.title
+end function
+
+// Show this dialog, in the center of the window.
+Dialog.open = function(context)
+	context.setFocus null
+	self._under = context.dialog
+	context.dialog = self
+	self._context = context
+	x = (context.root.width - self.width) / 2
+	y = (context.root.height - self.height) / 2
+	self._place x, y, self.width, self.height
+end function
+
+// Close this dialog, and then call onOK or onCancel.
+Dialog.finish = function(ok)
+	self._close
+	if ok then self.onOK else self.onCancel
+end function
+
+Dialog._close = function
+	self._context.setFocus null
+	self._context.dialog = self._under
+end function
+
+// Set our bounds, and position our controls to match.
+Dialog._place = function(x, y, width, height)
+	// Don't let the title bar get out of reach.
+	window = self._context.root
+	x = mathUtil.clamp(x, 50 - width, window.width - 50)
+	y = mathUtil.clamp(y, 0, mathUtil.max(0, window.height - self.titleBarHeight))
+	self.setXYWH round(x), round(y), round(width), round(height)
+	specs = self.layout.root.specs
+	specs.left = self.x
+	specs.top = self.y + self.titleBarHeight
+	specs.width = self.width
+	specs.height = self.height - self.titleBarHeight
+	qa.assert self.layout.resolve, "invalid layout for dialog " + self.title
+	for ctl in self.controls
+		ctl.moveToBox
+	end for
+end function
+
+// Handle all mouse input.
+Dialog.track = function(context, mouse)
+	if rl.IsMouseButtonPressed then self._press context, mouse
+	if not rl.IsMouseButtonDown then self._dragging = null
+	if self._dragging == "move" then
+		self._place mouse.x + self._dragOffset[0], mouse.y + self._dragOffset[1],
+		  self.width, self.height
+	else if self._dragging == "resize" then
+		width = mouse.x + self._dragOffset[0] - self.x
+		height = mouse.y + self._dragOffset[1] - self.y
+		self._place self.x, self.y,
+		  mathUtil.max(width, self.layout.constants.dialogWidth),
+		  mathUtil.max(height, self.layout.constants.dialogHeight)
+	else if self.x > context.root.width - 50 or
+	  self.y > context.root.height - self.titleBarHeight then
+		// The main window must have gotten smaller.
+		self._place self.x, self.y, self.width, self.height
+	end if
+end function
+
+Dialog.handleKeys = function(context)
+	if rl.IsKeyPressed(rl.KEY_ESCAPE) then
+		self.finish false
+	else if rl.IsKeyPressed(rl.KEY_ENTER) or rl.IsKeyPressed(rl.KEY_KP_ENTER) then
+		self.finish true
+	else if context.focus != null then
+		context.focus.handleKeys context
+	end if
+end function
+
+Dialog._press = function(context, mouse)
+	bounds = self.relativeTo(context.root)
+	inside = bounds.contains(mouse)
+	if inside and mouse.y < bounds.y + self.titleBarHeight then
+		self._dragging = "move"
+		self._dragOffset = [self.x - mouse.x, self.y - mouse.y]
+	else if inside and self.resizable and mouse.x >= bounds.maxX - self.gripSize and
+	  mouse.y >= bounds.maxY - self.gripSize then
+		self._dragging = "resize"
+		self._dragOffset = [self.maxX - mouse.x, self.maxY - mouse.y]
+	else
+		context.pressMouse self.controls, mouse
+	end if
+end function
+
+Dialog.render = function(context)
+	if self._under != null then self._under.render context
+	r = self.relativeTo(context.root)
+	colors = context.colors
+	window = context.root
+	// Dim everything else, to show that it can't be used now.
+	rl.DrawRectangle window.x, window.y, window.width, window.height, "#00000060"
+	rl.DrawRectangle r.x + 4, r.y + 4, r.width, r.height, "#00000050"  // (shadow)
+
+	context.sourceFrames.DialogBG.render r
+	rl.DrawRectangle r.x, r.y, r.width, self.titleBarHeight, colors.panelHeader
+	rl.DrawRectangle r.x, r.y + self.titleBarHeight - 1, r.width, 1, colors.panelBorder
+	font = context.fonts[self.font]
+	font.printCentered self.title, r.centerX,
+	  r.y + round((self.titleBarHeight - font.defaultSize) / 2), null, colors.text
+
+	for ctl in self.controls
+		ctl.render context
+	end for
+
+	if self.resizable then
+		for offset in [4, 9, 14]
+			rl.DrawLineEx [r.maxX - offset, r.maxY - 1], [r.maxX - 1, r.maxY - offset],
+			  1, colors.fieldBorder
+		end for
+	end if
+	rl.DrawRectangleLines r.x, r.y, r.width, r.height, colors.fieldBorder
+end function
+
+//----------------------------------------------------------------------
+// Alert: a dialog that tells the user something, or asks a simple question.  Its
+// layout is alert.grfon, in the theme folder.
+Alert = new Dialog
+Alert.name = "Alert"
+Alert.onOther = null  // function called after the user closes it with the third button
+
+// Make an alert, with a main message and (if not "") some details.  captions is a
+// map with captions for any of the buttons "ok", "cancel", and "other"; there's
+// no button for any that are missing.
+Alert.Make = function(context, message, details="", captions=null)
+	alert = super.Make("", LoadLayout(file.child(context.dirPath, "alert.grfon")))
+	alert.control("MessageText").text = message
+	alert.control("DetailsText").text = details
+	if captions == null then captions = {"ok": "OK"}
+	for key in ["ok", "cancel", "other"]
+		button = alert.control(key + "Btn")
+		if captions.hasIndex(key) then
+			button.caption = captions[key]
+		else
+			alert.controls.remove alert.controls.indexOf(button)
+		end if
+	end for
+	if captions.hasIndex("other") then
+		alert.control("otherBtn").onClick = function
+			alert._close
+			alert.onOther
+		end function
+	end if
+	return alert
+end function
+
+//----------------------------------------------------------------------
 // Spinner: a control that draws a spinning symbol indicating to the
 // user that the computer is hard at work doing something (and we don't
 // know how long it will take).  No user interaction.
@@ -1257,7 +1783,10 @@ controlClasses = {
 	"Panel": Panel,
 	"MenuBar": MenuBar,
 	"PushButton": PushButton,
+	"IconButton": IconButton,
 	"StaticText": StaticText,
+	"ScrollBar": ScrollBar,
+	"ListBox": ListBox,
 	"EditField": EditField,
 	"ToggleSwitch": ToggleSwitch,
 	"Spinner": Spinner,
@@ -1265,6 +1794,16 @@ controlClasses = {
 
 // Box specs that are about layout, and so are not copied to the control:
 _layoutSpecs = "class parent left right center width top bottom middle height".split
+
+// Load a layout file, and add its boxes to a new root box.  (The bounds of that
+// must still be set.)
+LoadLayout = function(path)
+	lay = new layout.Layout
+	lay.init
+	lay.newBox "root"
+	lay.addFromData grfon.parse(file_readAll(path))
+	return lay
+end function
 
 // Create a control for each box in the given layout that has a "class".
 // This may be a standard control, or one in extraClasses (a map of
