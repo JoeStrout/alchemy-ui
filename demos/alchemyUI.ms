@@ -7,6 +7,8 @@
 import "mapUtil"
 import "grfon"
 import "Rect"
+import "importUtil"
+ensureImport ["keyMap", "mathUtil"]
 rl = raylib
 rl.SetConfigFlags rl.FLAG_WINDOW_HIGHDPI + rl.FLAG_WINDOW_RESIZABLE
 rl.InitWindow
@@ -296,6 +298,25 @@ RenderContext.findColor = function(color, default)
 	return color
 end function
 
+// The control that keyboard input goes to, if any.  The app should call
+// focus.handleKeys(context) on each frame, and call setFocus (perhaps with
+// null) whenever the mouse is pressed.
+RenderContext.focus = null
+
+RenderContext.setFocus = function(control)
+	old = self.focus
+	if refEquals(old, control) then return
+	self.focus = control
+	if old != null then
+		old.hasFocus = false
+		old.loseFocus
+	end if
+	if control != null then
+		control.hasFocus = true
+		control.gainFocus
+	end if
+end function
+
 //----------------------------------------------------------------------
 // Control: a standard Rect subclass that handles rendering and
 // basic input events.
@@ -330,6 +351,26 @@ Control.canCaptureMouse = function(context, xy)
 end function
 
 Control.captureMouse = null
+
+// Keyboard focus.  Controls that accept typing should set canFocus to true, and
+// override handleKeys.  See RenderContext.setFocus, which maintains hasFocus
+// and calls gainFocus and loseFocus just after it changes.
+Control.canFocus = false
+Control.hasFocus = false
+Control.gainFocus = function
+end function
+Control.loseFocus = function
+end function
+Control.handleKeys = function(context)
+end function
+// Standard edit commands: "cut", "copy", "paste", "delete", and "selectAll".
+// Controls don't look for shortcuts for these; instead, the app should have menu
+// items for them, which call these methods on the control with the focus.
+Control.canDoCommand = function(command)
+	return false
+end function
+Control.doCommand = function(command)
+end function
 
 Control.moveToBox = function
 	// Update our bounds from our layout box.  Call this after resolving
@@ -390,6 +431,65 @@ PushButton.captureMouse = function
 	self.trackingMouse = true
 end function
 
+//----------------------------------------------------------------------
+// ToggleSwitch: a sliding on/off switch.  It's drawn at a fixed size, at the
+// left side of its bounds and centered vertically.
+ToggleSwitch = new Control
+ToggleSwitch.name = "ToggleSwitch"
+ToggleSwitch.on = false
+ToggleSwitch.onChange = null  // function called after the user flips the switch
+ToggleSwitch.trackWidth = 36
+ToggleSwitch.trackHeight = 20
+ToggleSwitch.slideTime = 0.12  // how long the knob takes to move, in seconds
+ToggleSwitch.trackingMouse = false
+ToggleSwitch._slide = null    // where the knob is, from 0 (off) to 1 (on)
+
+ToggleSwitch.render = function(context)
+	bounds = self.relativeTo(context.root)
+	pressed = false
+	if self.trackingMouse then
+		pressed = bounds.contains(rl.GetMouseX, rl.GetMouseY)
+		if not rl.IsMouseButtonDown then
+			self.trackingMouse = false
+			if pressed then
+				self.on = not self.on
+				self.onChange
+			end if
+			pressed = false
+		end if
+	end if
+
+	// Slide the knob towards where it should be.
+	goal = self.on != 0
+	if self._slide == null then self._slide = goal
+	maxStep = rl.GetFrameTime / self.slideTime
+	if abs(goal - self._slide) <= maxStep then
+		self._slide = goal
+	else
+		self._slide += maxStep * sign(goal - self._slide)
+	end if
+
+	w = self.trackWidth
+	h = self.trackHeight
+	x = bounds.x
+	y = round(bounds.centerY - h/2)
+	trackColor = "fieldBackground"
+	borderColor = "fieldBorder"
+	if self.on then
+		trackColor = "accent"
+		borderColor = "accent"
+	end if
+	rl.DrawRectangleRounded [x, y, w, h], 1, 12, context.colors[borderColor]
+	rl.DrawRectangleRounded [x+1, y+1, w-2, h-2], 1, 12, context.colors[trackColor]
+	knobColor = "text"
+	if pressed then knobColor = "weakText"
+	knobX = x + h/2 + (w - h) * self._slide
+	rl.DrawCircleV [knobX, y + h/2], h/2 - 3, context.colors[knobColor]
+end function
+
+ToggleSwitch.captureMouse = function
+	self.trackingMouse = true
+end function
 
 //----------------------------------------------------------------------
 // StaticText: a control that just displays a string of text.  It normally
@@ -406,6 +506,735 @@ StaticText.render = function(context)
 	color = context.findColor(self.color, "text")
 	font = context.fonts[self.font]
 	font.print self.text, destR.x, destR.y, font.defaultSize, color
+end function
+
+//----------------------------------------------------------------------
+// EditField: a single-line text edit field.  On a mouse press, the app should
+// call context.setFocus with this field, and then its captureMouse method.
+EditField = new Control
+EditField.name = "EditField"
+EditField.canFocus = true
+EditField.text = ""
+EditField.font = "SmallSystem"
+EditField.maxLength = null  // most characters the user can enter; null = no limit
+EditField.onChange = null   // function called after each change by the user
+EditField.onDone = null     // function called when editing ends (focus is lost)
+EditField.padding = 6       // space between the sides of the field and the text
+// The selection runs between cursor and anchor, in either order.  Both are
+// character positions, from 0 to text.len; when equal, nothing is selected.
+EditField.cursor = 0
+EditField.anchor = 0
+EditField.trackingMouse = false
+EditField._scrollX = 0      // how far the text is scrolled to the left
+EditField._newPress = false // true when there's a mouse press yet to be handled
+EditField._pressX = 0       // where and when the mouse was last pressed
+EditField._pressTime = -1
+EditField._clicks = 0       // 1 for a single click, 2 for double, 3 for triple
+EditField._dragging = false // true once the mouse has moved enough since the press
+EditField._blinkStart = 0
+EditField._originalText = ""  // text to go back to if the user presses Escape
+
+EditField.setText = function(newText)
+	self.text = "" + newText  // (also converts a number to a string, or null to "")
+	self._fixSelection
+end function
+
+EditField.gainFocus = function
+	self._originalText = self.text
+	self._blinkStart = rl.GetTime
+	// Discard anything typed before now.
+	while rl.GetCharPressed
+	end while
+end function
+
+EditField.loseFocus = function
+	self.trackingMouse = false
+	self._newPress = false
+	self._scrollX = 0
+	self.onDone
+end function
+
+// Keep the cursor and anchor valid, even if the text was changed by other code.
+EditField._fixSelection = function
+	if self.cursor > self.text.len then self.cursor = self.text.len
+	if self.anchor > self.text.len then self.anchor = self.text.len
+end function
+
+// Get the selection as [start, stop], with start <= stop.
+EditField._selection = function
+	if self.anchor < self.cursor then return [self.anchor, self.cursor]
+	return [self.cursor, self.anchor]
+end function
+
+EditField._moveCursor = function(pos, extendSelection=false)
+	self.cursor = pos
+	if not extendSelection then self.anchor = pos
+	self._blinkStart = rl.GetTime
+end function
+
+// Replace the selected text (if any) with the given string, or as much of it
+// as fits, on behalf of the user.
+EditField._insert = function(s)
+	sel = self._selection
+	before = self.text[:sel[0]]
+	after = self.text[sel[1]:]
+	if self.maxLength != null then
+		room = self.maxLength - before.len - after.len
+		if room < 0 then room = 0
+		s = s[:room]
+	end if
+	oldText = self.text
+	self.text = before + s + after
+	self._moveCursor before.len + s.len
+	if self.text != oldText then self.onChange
+end function
+
+//	Keyboard
+
+EditField.handleKeys = function(context)
+	self._fixSelection
+	self._handlePress context
+	command = keyMap.commandDown
+
+	typed = ""
+	while true
+		code = rl.GetCharPressed
+		if code == 0 then break
+		if not _isControlChar(code) then typed += char(code)
+	end while
+	if typed and not command then self._insert typed
+
+	self._handleArrows command
+	if keyMap.keyTyped(rl.KEY_BACKSPACE) then self._delete -1, command
+	if keyMap.keyTyped(rl.KEY_DELETE) then self._delete 1, command
+
+	if rl.IsKeyPressed(rl.KEY_ESCAPE) then
+		if self.text != self._originalText then
+			self.setText self._originalText
+			self.onChange
+		end if
+		context.setFocus null
+	else if rl.IsKeyPressed(rl.KEY_ENTER) or rl.IsKeyPressed(rl.KEY_KP_ENTER) then
+		context.setFocus null
+	end if
+end function
+
+EditField.canDoCommand = function(command)
+	if command == "paste" then return _toSingleLine(rl.GetClipboardText) != ""
+	if command == "selectAll" then return self.text != ""
+	if ["cut", "copy", "delete"].indexOf(command) == null then return false
+	return self.cursor != self.anchor
+end function
+
+EditField.doCommand = function(command)
+	self._fixSelection
+	if command == "selectAll" then
+		self.anchor = 0
+		self._moveCursor self.text.len, true
+	else if command == "paste" then
+		s = _toSingleLine(rl.GetClipboardText)
+		if s then self._insert s
+	else if self.cursor != self.anchor then
+		sel = self._selection
+		if command == "cut" or command == "copy" then
+			rl.SetClipboardText self.text[sel[0]:sel[1]]
+		end if
+		if command == "cut" or command == "delete" then self._insert ""
+	end if
+end function
+
+EditField._handleArrows = function(command)
+	shift = keyMap.shiftDown
+	if keyMap.keyTyped(rl.KEY_HOME) or keyMap.keyTyped(rl.KEY_UP) then
+		self._moveCursor 0, shift
+	end if
+	if keyMap.keyTyped(rl.KEY_END) or keyMap.keyTyped(rl.KEY_DOWN) then
+		self._moveCursor self.text.len, shift
+	end if
+	for direction in [-1, 1]
+		key = rl.KEY_LEFT
+		if direction > 0 then key = rl.KEY_RIGHT
+		if not keyMap.keyTyped(key) then continue
+		pos = self.cursor
+		sel = self._selection
+		hadSelection = sel[0] < sel[1]
+		if hadSelection and not shift then pos = sel[direction > 0]
+		// A plain arrow key with text selected only collapses the selection.
+		if shift or command or keyMap.altDown or not hadSelection then
+			pos = self._step(pos, direction, command)
+		end if
+		self._moveCursor pos, shift
+	end for
+end function
+
+// Delete the selection; or if there is none, then whatever is next to the cursor
+// in the given direction.
+EditField._delete = function(direction, command)
+	if self.anchor == self.cursor then
+		self.anchor = self._step(self.cursor, direction, command)
+	end if
+	self._insert ""
+end function
+
+// Find where an arrow key would go from the given position: all the way with
+// Command, by a word with Alt, and otherwise by one character.
+EditField._step = function(pos, direction, command)
+	limit = 0
+	if direction > 0 then limit = self.text.len
+	if command or pos == limit then return limit
+	if not keyMap.altDown then return pos + direction
+	// Skip any spaces and punctuation, and then the word after that.
+	for inWord in [false, true]
+		while pos != limit
+			c = self.text[pos - (direction < 0)]  // character we'd move over
+			if (_charKind(c) == "word") != inWord then break
+			pos += direction
+		end while
+	end for
+	return pos
+end function
+
+//	Mouse
+
+EditField.captureMouse = function
+	x = rl.GetMouseX
+	now = rl.GetTime
+	if self._clicks > 0 and now - self._pressTime < 0.4 and abs(x - self._pressX) < 5 then
+		if self._clicks < 3 then self._clicks += 1
+	else
+		self._clicks = 1
+	end if
+	self._pressX = x
+	self._pressTime = now
+	self._dragging = false
+	self.trackingMouse = true
+	self._newPress = true  // (we need the context to do the rest)
+end function
+
+// Get the X position, on screen, of the start of the text.
+EditField._textX = function(context)
+	return self.x + context.root.x + self.padding - round(self._scrollX)
+end function
+
+// Find the character position nearest to the given X position on screen.
+EditField._positionAt = function(context, x)
+	font = context.fonts[self.font]
+	x -= self._textX(context)
+	// Do a binary search for the last position that's not to the right of x.
+	low = 0
+	high = self.text.len
+	while low < high
+		mid = ceil((low + high) / 2)
+		if font.width(self.text[:mid]) <= x then low = mid else high = mid - 1
+	end while
+	if low == self.text.len then return low
+	middle = (font.width(self.text[:low]) + font.width(self.text[:low+1])) / 2
+	return low + (x >= middle)
+end function
+
+// Handle a new mouse press, if there is one.
+EditField._handlePress = function(context)
+	if not self._newPress then return
+	self._newPress = false
+	pos = self._positionAt(context, self._pressX)
+	if keyMap.shiftDown then
+		self._clicks = 1
+		self._moveCursor pos, true
+	else if self._clicks == 1 then
+		self._moveCursor pos
+	else if self._clicks == 2 then
+		self._selectWord context, pos
+	else
+		self.anchor = 0
+		self._moveCursor self.text.len, true
+	end if
+end function
+
+// Select the word that was double-clicked, given the position nearest the mouse.
+// (Or if it's not on a word, then the run of spaces or punctuation there.)
+EditField._selectWord = function(context, pos)
+	if self.text == "" then return
+	// The character under the mouse may be on either side of that position.
+	x = self._textX(context) + context.fonts[self.font].width(self.text[:pos])
+	if pos == self.text.len or (pos > 0 and self._pressX < x) then pos -= 1
+	kind = _charKind(self.text[pos])
+	start = pos
+	while start > 0 and _charKind(self.text[start-1]) == kind
+		start -= 1
+	end while
+	stop = pos + 1
+	while stop < self.text.len and _charKind(self.text[stop]) == kind
+		stop += 1
+	end while
+	self.anchor = start
+	self._moveCursor stop, true
+end function
+
+EditField._trackDrag = function(context, bounds)
+	x = rl.GetMouseX
+	if abs(x - self._pressX) > 2 then self._dragging = true
+	// (After a double or triple click, just keep what that selected.)
+	if self._dragging and self._clicks == 1 then
+		// Past either end, scroll; the further past it, the faster.
+		past = 0
+		if x < bounds.x then past = x - bounds.x
+		if x > bounds.maxX then past = x - bounds.maxX
+		self._scrollX += past * 10 * rl.GetFrameTime
+		self._limitScroll context
+		self._moveCursor self._positionAt(context, x - past), true
+	end if
+	if not rl.IsMouseButtonDown then self.trackingMouse = false
+end function
+
+//	Drawing
+
+// Don't scroll past the start of the text, or leave needless space after it.
+EditField._limitScroll = function(context)
+	limit = context.fonts[self.font].width(self.text) - (self.width - self.padding*2)
+	if self._scrollX > limit then self._scrollX = limit
+	if self._scrollX < 0 then self._scrollX = 0
+end function
+
+EditField._scrollToCursor = function(context)
+	cursorX = context.fonts[self.font].width(self.text[:self.cursor])
+	viewWidth = self.width - self.padding*2
+	if self._scrollX > cursorX then self._scrollX = cursorX
+	if self._scrollX < cursorX - viewWidth then self._scrollX = cursorX - viewWidth
+	self._limitScroll context
+end function
+
+EditField.render = function(context)
+	bounds = self.relativeTo(context.root)
+	self._fixSelection
+	self._handlePress context
+	if self.trackingMouse then self._trackDrag context, bounds
+	if self.hasFocus then self._scrollToCursor context
+
+	colors = context.colors
+	borderColor = colors.fieldBorder
+	if self.hasFocus then borderColor = colors.accent
+	rl.DrawRectangle bounds.x, bounds.y, bounds.width, bounds.height, colors.fieldBackground
+	rl.DrawRectangleLines bounds.x, bounds.y, bounds.width, bounds.height, borderColor
+
+	font = context.fonts[self.font]
+	size = font.defaultSize
+	x = self._textX(context)
+	y = round(bounds.centerY - size/2)
+	rl.BeginScissorMode bounds.x + 1, bounds.y + 1, bounds.width - 2, bounds.height - 2
+	sel = self._selection
+	if self.hasFocus and sel[0] < sel[1] then
+		startX = round(x + font.width(self.text[:sel[0]]))
+		stopX = round(x + font.width(self.text[:sel[1]]))
+		rl.DrawRectangle startX, y - 2, stopX - startX, size + 4, colors.textSelection
+	end if
+	font.print self.text, x, y, size, colors.text
+	// (Show the cursor only when nothing is selected.)
+	if self.hasFocus and sel[0] == sel[1] and (rl.GetTime - self._blinkStart) % 1 < 0.5 then
+		cursorX = round(x + font.width(self.text[:self.cursor]))
+		rl.DrawRectangle cursorX, y - 2, 1, size + 4, colors.text
+	end if
+	rl.EndScissorMode
+end function
+
+//	Helper functions for EditField
+
+_isControlChar = function(code)
+	return code < 32 or 127 <= code < 160
+end function
+
+// Classify a character, for finding the ends of words.  Anything beyond ASCII
+// is assumed to be a letter.
+_charKind = function(c)
+	if c == " " or c.code == 160 then return "space"
+	if c == "_" or "0" <= c <= "9" or c.lower != c.upper or c.code > 127 then return "word"
+	return "punctuation"
+end function
+
+// Prepare pasted text (or null) for a single-line field: line breaks and tabs
+// become spaces, and other control characters are dropped.
+_toSingleLine = function(s)
+	if s == null then return ""
+	result = []
+	for c in s.replace(char(13) + char(10), " ")
+		if c == char(9) or c == char(10) or c == char(13) then c = " "
+		if not _isControlChar(c.code) then result.push c
+	end for
+	return result.join("")
+end function
+
+//----------------------------------------------------------------------
+// MenuItem: one line of a Menu, normally created by Menu.addItem.
+//
+// isEnabled and isChecked may each be either a plain value, or a function that
+// returns one (in which case, they're always up to date).
+MenuItem = {}
+MenuItem.text = ""
+MenuItem.action = null         // function to call; if null, the item is disabled
+MenuItem.isEnabled = true
+MenuItem.isChecked = false
+MenuItem.isSeparator = false   // true for just a line between other items
+MenuItem.height = 24
+// The shortcut is a character to type along with Control or Command.
+MenuItem.shortcut = null
+MenuItem.shortcutShift = false // whether the shortcut also needs Shift
+MenuItem.repeats = false       // whether holding down the shortcut repeats it
+MenuItem.shortcutLabel = ""    // text to show for the shortcut
+// Raylib codes of any keys (such as Delete) that do the same thing by themselves.
+// These work only when no control has the focus, since it might use them for typing.
+MenuItem.keys = []
+
+// Make an item.  The shortcut may be a character, like "Z", or that with Shift,
+// like "Shift+Z".
+MenuItem.Make = function(text, shortcut=null, action=null)
+	item = new self
+	item.text = text
+	item.action = @action
+	if shortcut then
+		item.shortcut = shortcut[-1].lower
+		item.shortcutShift = shortcut.len > 1
+		item.shortcutLabel = _commandKeyName + "+" + shortcut.upper
+		if item.shortcutShift then
+			item.shortcutLabel = "Shift+" + _commandKeyName + "+" + shortcut[-1].upper
+		end if
+	end if
+	return item
+end function
+
+// Find whether the user can choose this item now.
+MenuItem.canChoose = function
+	return not self.isSeparator and @self.action != null and self.isEnabled
+end function
+
+MenuItem.shortcutTyped = function
+	if self.shortcut == null or self.shortcutShift != keyMap.shiftDown then return false
+	if self.repeats then return keyMap.typed(self.shortcut)
+	return rl.IsKeyPressed(keyMap.codeForChar(self.shortcut))
+end function
+
+// Find whether any of our `keys` was just pressed.
+MenuItem.keyPressed = function
+	for code in self.keys
+		if rl.IsKeyPressed(code) then return true
+	end for
+	return false
+end function
+
+_commandKeyName = "Ctrl"
+if version.get("platform", "")[:5] == "macOS" then _commandKeyName = "Cmd"
+
+//----------------------------------------------------------------------
+// Menu: a list of items that pops up on top of the other controls.  This takes
+// care of its appearance, and which item is highlighted; see MenuBar for the
+// rest.
+Menu = new Control
+Menu.name = "Menu"
+Menu.title = ""
+Menu.font = "SmallSystem"
+Menu.items = null
+Menu.highlighted = null   // the MenuItem under the mouse, if it can be chosen
+Menu.leftMargin = 26      // space to the left of the text (for a checkmark)
+Menu.rightMargin = 14
+Menu.shortcutGap = 32     // least space between the text and the shortcuts
+Menu.verticalPadding = 4  // space above the first item, and below the last
+
+Menu.Make = function(title)
+	menu = super.Make(title)
+	menu.title = title
+	menu.items = []
+	return menu
+end function
+
+// Add an item to the end of the menu, and return it.  See MenuItem.Make.
+Menu.addItem = function(text, shortcut=null, action=null)
+	item = MenuItem.Make(text, shortcut, @action)
+	self.items.push item
+	return item
+end function
+
+Menu.addSeparator = function
+	item = new MenuItem
+	item.isSeparator = true
+	item.height = 9
+	self.items.push item
+end function
+
+// Set our size to fit the items, and our position to that given, or as near
+// as we can get without going off the right side of the window.
+Menu.place = function(context, x, y)
+	font = context.fonts[self.font]
+	textWidth = 0
+	shortcutWidth = 0
+	height = self.verticalPadding * 2
+	for item in self.items
+		textWidth = mathUtil.max(textWidth, font.width(item.text))
+		if item.shortcutLabel then
+			shortcutWidth = mathUtil.max(shortcutWidth, font.width(item.shortcutLabel) + self.shortcutGap)
+		end if
+		height += item.height
+	end for
+	width = ceil(self.leftMargin + textWidth + shortcutWidth + self.rightMargin)
+	x = mathUtil.max(0, mathUtil.min(x, context.root.width - width))
+	self.setXYWH x, y, width, height
+end function
+
+// Get the item at the given screen position, or null if none.
+Menu.itemAt = function(context, xy)
+	bounds = self.relativeTo(context.root)
+	if not bounds.contains(xy) then return null
+	y = bounds.y + self.verticalPadding
+	for item in self.items
+		if y <= xy.y < y + item.height then return item
+		y += item.height
+	end for
+	return null
+end function
+
+// Highlight the given item, or nothing if it's null or can't be chosen.
+Menu.highlight = function(item)
+	self.highlighted = null
+	if item != null and item.canChoose then self.highlighted = item
+end function
+
+// Move the highlight up (-1) or down (1) to the next item that can be chosen,
+// wrapping around at the ends.
+Menu.moveHighlight = function(direction)
+	count = self.items.len
+	index = -1
+	if direction < 0 then index = count
+	for i in self.items.indexes
+		if refEquals(self.items[i], self.highlighted) then index = i
+	end for
+	for i in range(1, count, 1)
+		item = self.items[(index + direction * i + count) % count]
+		if not item.canChoose then continue
+		self.highlighted = item
+		return
+	end for
+end function
+
+Menu.render = function(context)
+	r = self.relativeTo(context.root)
+	colors = context.colors
+	font = context.fonts[self.font]
+	size = font.defaultSize
+	rl.DrawRectangle r.x + 3, r.y + 3, r.width, r.height, "#00000050"  // (shadow)
+	rl.DrawRectangle r.x, r.y, r.width, r.height, colors.panel
+	rl.DrawRectangleLines r.x, r.y, r.width, r.height, colors.fieldBorder
+	y = r.y + self.verticalPadding
+	for item in self.items
+		middle = y + floor(item.height / 2)
+		if item.isSeparator then
+			rl.DrawRectangle r.x + 8, middle, r.width - 16, 1, colors.fieldBorder
+		else
+			color = colors.disabledText
+			shortcutColor = color
+			if item.canChoose then
+				color = colors.text
+				shortcutColor = colors.weakText
+			end if
+			if refEquals(item, self.highlighted) then
+				rl.DrawRectangle r.x + 1, y, r.width - 2, item.height, colors.textSelection
+			end if
+			if item.isChecked then
+				rl.DrawLineEx [r.x + 9, middle], [r.x + 12, middle + 4], 2, color
+				rl.DrawLineEx [r.x + 12, middle + 4], [r.x + 18, middle - 4], 2, color
+			end if
+			textY = round(middle - size/2)
+			font.print item.text, r.x + self.leftMargin, textY, size, color
+			if item.shortcutLabel then
+				x = r.maxX - self.rightMargin - font.width(item.shortcutLabel)
+				font.print item.shortcutLabel, round(x), textY, size, shortcutColor
+			end if
+		end if
+		y += item.height
+	end for
+end function
+
+//----------------------------------------------------------------------
+// MenuBar: a row of menu titles, and the menus that open from them.
+//
+// The user can either click a title and then click an item, or press on the
+// title, drag to an item, and release.  While a menu is open, the arrow keys,
+// Enter, and Escape work too.
+//
+// On each frame, the app should call:
+//	trackMenus, before handling any other input (and skip that if it returns true)
+//	handleShortcuts, before giving keys to the control with the focus
+//	renderMenu, after rendering all the controls (so the menu is on top)
+MenuBar = new Panel
+MenuBar.name = "MenuBar"
+MenuBar.color = "panelHeader"
+MenuBar.font = "SmallSystem"
+MenuBar.menus = null
+MenuBar.openMenu = null    // the Menu now open, if any
+MenuBar.leftMargin = 1     // space before the first title
+MenuBar.titlePadding = 9   // space on each side of a title's text
+MenuBar._lastMouse = null  // where the mouse was on the last frame, as [x, y]
+
+MenuBar.Make = function(name, bounds)
+	bar = super.Make(name, bounds)
+	bar.menus = []
+	return bar
+end function
+
+// Add a new menu to the right of any others, and return it.
+MenuBar.addMenu = function(title)
+	menu = Menu.Make(title)
+	menu.font = self.font
+	self.menus.push menu
+	return menu
+end function
+
+// Get the bounds of a menu's title, relative to context.root.
+MenuBar.titleBounds = function(context, menu)
+	font = context.fonts[self.font]
+	x = self.x + self.leftMargin
+	for m in self.menus
+		width = round(font.width(m.title)) + self.titlePadding * 2
+		if refEquals(m, menu) then return Rect.MakeXYWH(x, self.y, width, self.height)
+		x += width
+	end for
+	return null
+end function
+
+// Get the menu whose title is at the given screen position, or null if none.
+MenuBar.menuAt = function(context, xy)
+	for menu in self.menus
+		if self.titleBounds(context, menu).relativeTo(context.root).contains(xy) then return menu
+	end for
+	return null
+end function
+
+MenuBar.open = function(context, menu)
+	// (This doesn't change the focus, since that's what edit commands act on.)
+	if menu.items.len == 0 then return
+	menu.highlighted = null
+	self.openMenu = menu
+	self._place context
+end function
+
+MenuBar.close = function
+	self.openMenu = null
+end function
+
+// Put the open menu just below its title.
+MenuBar._place = function(context)
+	bounds = self.titleBounds(context, self.openMenu)
+	self.openMenu.place context, bounds.x, bounds.maxY
+end function
+
+// Close the menu, and then do what the given item says.
+MenuBar._choose = function(item)
+	self.close
+	item.action
+end function
+
+// Handle the mouse and keyboard as needed for the menus.  Returns true if there
+// is (or just was) a menu open, in which case nothing else should respond to them.
+MenuBar.trackMenus = function(context, mouse)
+	mouseMoved = [mouse.x, mouse.y] != self._lastMouse
+	self._lastMouse = [mouse.x, mouse.y]
+	pressed = rl.IsMouseButtonPressed
+	if self.openMenu == null then
+		if not pressed then return false
+		menu = self.menuAt(context, mouse)
+		if menu == null then return false
+		self.open context, menu
+		return true
+	end if
+
+	self._place context  // (in case the window size has changed)
+	titleMenu = self.menuAt(context, mouse)
+	inMenu = self.openMenu.relativeTo(context.root).contains(mouse)
+	if pressed and not inMenu then
+		// A click on the open menu's own title closes it, as does one elsewhere.
+		if titleMenu == null or refEquals(titleMenu, self.openMenu) then
+			self.close
+		else
+			self.open context, titleMenu
+		end if
+		return true
+	end if
+	// (Only when the mouse moves, so that it doesn't fight with the arrow keys.)
+	if mouseMoved then
+		if titleMenu != null and not refEquals(titleMenu, self.openMenu) then
+			self.open context, titleMenu
+			inMenu = false
+		end if
+		self.openMenu.highlight self.openMenu.itemAt(context, mouse)
+	end if
+	if rl.IsMouseButtonReleased then
+		item = self.openMenu.itemAt(context, mouse)
+		if item != null and item.canChoose then
+			self._choose item
+		else if not inMenu and titleMenu == null then
+			self.close
+		end if
+		return true
+	end if
+	self._handleMenuKeys context
+	return true
+end function
+
+// Handle keys while a menu is open.
+MenuBar._handleMenuKeys = function(context)
+	menu = self.openMenu
+	if rl.IsKeyPressed(rl.KEY_ESCAPE) then
+		self.close
+	else if rl.IsKeyPressed(rl.KEY_ENTER) or rl.IsKeyPressed(rl.KEY_KP_ENTER) then
+		if menu.highlighted != null then self._choose menu.highlighted
+	else if keyMap.keyTyped(rl.KEY_UP) then
+		menu.moveHighlight -1
+	else if keyMap.keyTyped(rl.KEY_DOWN) then
+		menu.moveHighlight 1
+	else if keyMap.keyTyped(rl.KEY_LEFT) then
+		self._openNext context, -1
+	else if keyMap.keyTyped(rl.KEY_RIGHT) then
+		self._openNext context, 1
+	end if
+end function
+
+// Switch to the next menu to the left (-1) or right (1), wrapping around.
+MenuBar._openNext = function(context, direction)
+	for i in self.menus.indexes
+		if not refEquals(self.menus[i], self.openMenu) then continue
+		self.open context, self.menus[(i + direction + self.menus.len) % self.menus.len]
+		return
+	end for
+end function
+
+// If the user just typed the shortcut for a menu item, then do that (if it's
+// enabled).  Returns true if we handled the key.
+MenuBar.handleShortcuts = function(context)
+	command = keyMap.commandDown
+	if command then keyMap.refresh  // (in case the user has switched keyboard layouts)
+	for menu in self.menus
+		for item in menu.items
+			typed = command and item.shortcutTyped
+			if not typed and context.focus == null then typed = item.keyPressed
+			if not typed then continue
+			if item.canChoose then item.action
+			return true
+		end for
+	end for
+	return false
+end function
+
+MenuBar.render = function(context)
+	super.render context
+	font = context.fonts[self.font]
+	for menu in self.menus
+		r = self.titleBounds(context, menu).relativeTo(context.root)
+		if refEquals(menu, self.openMenu) then
+			rl.DrawRectangle r.x, r.y, r.width, r.height, context.colors.textSelection
+		end if
+		font.print menu.title, r.x + self.titlePadding, round(r.centerY - font.defaultSize/2),
+		  font.defaultSize, context.colors.text
+	end for
+end function
+
+MenuBar.renderMenu = function(context)
+	if self.openMenu != null then self.openMenu.render context
 end function
 
 //----------------------------------------------------------------------
@@ -426,8 +1255,11 @@ end function
 // Standard control classes, by the name used for them in a layout file:
 controlClasses = {
 	"Panel": Panel,
+	"MenuBar": MenuBar,
 	"PushButton": PushButton,
 	"StaticText": StaticText,
+	"EditField": EditField,
+	"ToggleSwitch": ToggleSwitch,
 	"Spinner": Spinner,
 }
 

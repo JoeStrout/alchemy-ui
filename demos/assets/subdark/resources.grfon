@@ -61,6 +61,14 @@ colors: {
 	text: #EEEEEE
 	strongText: #FFFFFF
 	weakText: #CCCCCC
+	disabledText: #777777
 	buttonCaption: #FFFFFF
 	buttonPressedCaption: #CCCCFF
+	// accent: used for a switch that's on, the border of a focused field, etc.
+	accent: #4A90E2
+	// inside of an edit field, or of a switch that's off:
+	fieldBackground: #262626
+	fieldBorder: #6A6A6A
+	// background of selected text:
+	textSelection: #2F5D94
 }
