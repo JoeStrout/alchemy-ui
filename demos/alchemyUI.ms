@@ -636,36 +636,47 @@ StaticText.render = function(context)
 end function
 
 //----------------------------------------------------------------------
-// ScrollBar: a vertical scroll bar.  This is assumed to be the same height as the
-// view that it scrolls.
+// ScrollBar: a vertical or horizontal scroll bar.  This is assumed to be the same
+// length as the view that it scrolls (that is, the same height if it's vertical, or
+// the same width if horizontal).  All sizes and positions here are in the direction
+// that it scrolls.
 ScrollBar = new Control
 ScrollBar.name = "ScrollBar"
-ScrollBar.contentSize = 0   // full height of the content
-ScrollBar.scroll = 0        // how far down the content is scrolled
+ScrollBar.direction = "vertical"  // or "horizontal"
+ScrollBar.contentSize = 0   // full size of the content
+ScrollBar.scroll = 0        // how far down (or to the right) the content is scrolled
 ScrollBar.trackingMouse = false
 ScrollBar._newPress = false   // true when there's a mouse press yet to be handled
-ScrollBar._dragOffset = null  // from the mouse to the top of the thumb, if dragging that
+ScrollBar._dragOffset = null  // from the mouse to the start of the thumb, if dragging that
+
+// Get the size of the view, which is also our own length.
+ScrollBar.viewSize = function
+	if self.direction == "horizontal" then return self.width
+	return self.height
+end function
 
 ScrollBar.maxScroll = function
-	return mathUtil.max(0, self.contentSize - self.height)
+	return mathUtil.max(0, self.contentSize - self.viewSize)
 end function
 
-ScrollBar.scrollTo = function(y)
-	self.scroll = round(mathUtil.clamp(y, 0, self.maxScroll))
+ScrollBar.scrollTo = function(position)
+	self.scroll = round(mathUtil.clamp(position, 0, self.maxScroll))
 end function
 
-// Scroll no more than needed to show the part of the content with the given top
-// and height.
-ScrollBar.reveal = function(top, height)
-	if self.scroll > top then self.scrollTo top
-	if self.scroll < top + height - self.height then self.scrollTo top + height - self.height
+// Scroll no more than needed to show the part of the content with the given start
+// (its top or left side) and size.
+ScrollBar.reveal = function(start, size)
+	if self.scroll > start then self.scrollTo start
+	if self.scroll < start + size - self.viewSize then self.scrollTo start + size - self.viewSize
 end function
 
-// Get the bounds of the thumb, given our own bounds on screen.
-ScrollBar._thumb = function(bounds)
-	h = mathUtil.max(24, round(bounds.height * bounds.height / self.contentSize))
-	y = bounds.y + round((bounds.height - h) * self.scroll / self.maxScroll)
-	return Rect.MakeXYWH(bounds.x + 2, y, bounds.width - 4, h)
+ScrollBar._thumbSize = function
+	return mathUtil.max(24, round(self.viewSize * self.viewSize / self.contentSize))
+end function
+
+// Get where the thumb starts, relative to the start of the scroll bar.
+ScrollBar._thumbStart = function
+	return round((self.viewSize - self._thumbSize) * self.scroll / self.maxScroll)
 end function
 
 ScrollBar.captureMouse = function
@@ -674,20 +685,23 @@ ScrollBar.captureMouse = function
 end function
 
 ScrollBar._trackMouse = function(bounds)
-	mouseY = rl.GetMouseY
-	thumb = self._thumb(bounds)
+	if self.direction == "horizontal" then
+		mousePos = rl.GetMouseX - bounds.x
+	else
+		mousePos = rl.GetMouseY - bounds.y
+	end if
 	if self._newPress then
 		self._newPress = false
 		self._dragOffset = null
-		if mouseY < thumb.y then
-			self.scrollTo self.scroll - self.height
-		else if mouseY >= thumb.maxY then
-			self.scrollTo self.scroll + self.height
+		if mousePos < self._thumbStart then
+			self.scrollTo self.scroll - self.viewSize
+		else if mousePos >= self._thumbStart + self._thumbSize then
+			self.scrollTo self.scroll + self.viewSize
 		else
-			self._dragOffset = thumb.y - mouseY
+			self._dragOffset = self._thumbStart - mousePos
 		end if
 	else if self._dragOffset != null then
-		fraction = (mouseY + self._dragOffset - bounds.y) / (bounds.height - thumb.height)
+		fraction = (mousePos + self._dragOffset) / (self.viewSize - self._thumbSize)
 		self.scrollTo fraction * self.maxScroll
 	end if
 	if not rl.IsMouseButtonDown then self.trackingMouse = false
@@ -706,8 +720,13 @@ ScrollBar.render = function(context)
 	if self.trackingMouse then self._trackMouse bounds
 	color = colors.fieldBorder
 	if self.trackingMouse and self._dragOffset != null then color = colors.weakText
-	t = self._thumb(bounds)
-	rl.DrawRectangleRounded [t.x, t.y + 2, t.width, t.height - 4], 1, 8, color
+	if self.direction == "horizontal" then
+		thumb = Rect.MakeXYWH(bounds.x + self._thumbStart, bounds.y, self._thumbSize, bounds.height)
+	else
+		thumb = Rect.MakeXYWH(bounds.x, bounds.y + self._thumbStart, bounds.width, self._thumbSize)
+	end if
+	thumb.inset 2
+	rl.DrawRectangleRounded [thumb.x, thumb.y, thumb.width, thumb.height], 1, 8, color
 end function
 
 //----------------------------------------------------------------------
