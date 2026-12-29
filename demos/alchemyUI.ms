@@ -380,6 +380,16 @@ end function
 // to it, and render it on top of everything else.  See Dialog.
 RenderContext.dialog = null
 
+// Find whether an open dialog keeps the given control from being used.  (Controls under
+// a dialog are still rendered, so any that check for input then should call this.)
+RenderContext.isBlocked = function(control)
+	if self.dialog == null then return false
+	for ctl in self.dialog.controls
+		if refEquals(ctl, control) then return false
+	end for
+	return true
+end function
+
 //----------------------------------------------------------------------
 // Control: a standard Rect subclass that handles rendering and
 // basic input events.
@@ -420,6 +430,7 @@ Control.captureMouse = null
 // and calls gainFocus and loseFocus just after it changes.
 Control.canFocus = false
 Control.hasFocus = false
+Control.wantsEnter = false  // whether the Enter key is for this control, even in a Dialog
 Control.gainFocus = function
 end function
 Control.loseFocus = function
@@ -852,6 +863,7 @@ EditField.canFocus = true
 EditField.text = ""
 EditField.font = "SmallSystem"
 EditField.maxLength = null  // most characters the user can enter; null = no limit
+EditField.readOnly = false  // if true, the user can select and copy, but not change, the text
 EditField.onChange = null   // function called after each change by the user
 EditField.onDone = null     // function called when editing ends (focus is lost)
 EditField.padding = 6       // space between the sides of the field and the text
@@ -863,6 +875,7 @@ EditField.trackingMouse = false
 EditField._scrollX = 0      // how far the text is scrolled to the left
 EditField._newPress = false // true when there's a mouse press yet to be handled
 EditField._pressX = 0       // where and when the mouse was last pressed
+EditField._pressY = 0
 EditField._pressTime = -1
 EditField._clicks = 0       // 1 for a single click, 2 for double, 3 for triple
 EditField._dragging = false // true once the mouse has moved enough since the press
@@ -910,6 +923,7 @@ end function
 // Replace the selected text (if any) with the given string, or as much of it
 // as fits, on behalf of the user.
 EditField._insert = function(s)
+	if self.readOnly then return
 	sel = self._selection
 	before = self.text[:sel[0]]
 	after = self.text[sel[1]:]
@@ -943,8 +957,13 @@ EditField.handleKeys = function(context)
 	if keyMap.keyTyped(rl.KEY_BACKSPACE) then self._delete -1, command
 	if keyMap.keyTyped(rl.KEY_DELETE) then self._delete 1, command
 
+	self._handleEndKeys context
+end function
+
+// Handle the keys that finish editing: Enter, or Escape to also undo it.
+EditField._handleEndKeys = function(context)
 	if rl.IsKeyPressed(rl.KEY_ESCAPE) then
-		if self.text != self._originalText then
+		if self.text != self._originalText and not self.readOnly then
 			self.setText self._originalText
 			self.onChange
 		end if
@@ -954,20 +973,27 @@ EditField.handleKeys = function(context)
 	end if
 end function
 
+// Get the part of some pasted text (or null) that's suitable for this field.
+EditField._cleanPaste = function(s)
+	return _toSingleLine(s)
+end function
+
 EditField.canDoCommand = function(command)
-	if command == "paste" then return _toSingleLine(rl.GetClipboardText) != ""
+	if self.readOnly and command != "copy" and command != "selectAll" then return false
+	if command == "paste" then return self._cleanPaste(rl.GetClipboardText) != ""
 	if command == "selectAll" then return self.text != ""
 	if ["cut", "copy", "delete"].indexOf(command) == null then return false
 	return self.cursor != self.anchor
 end function
 
 EditField.doCommand = function(command)
+	if self.readOnly and command != "copy" and command != "selectAll" then return
 	self._fixSelection
 	if command == "selectAll" then
 		self.anchor = 0
 		self._moveCursor self.text.len, true
 	else if command == "paste" then
-		s = _toSingleLine(rl.GetClipboardText)
+		s = self._cleanPaste(rl.GetClipboardText)
 		if s then self._insert s
 	else if self.cursor != self.anchor then
 		sel = self._selection
@@ -978,7 +1004,8 @@ EditField.doCommand = function(command)
 	end if
 end function
 
-EditField._handleArrows = function(command)
+// Handle Home, End, and the up and down arrows.
+EditField._handleRowKeys = function(command)
 	shift = keyMap.shiftDown
 	if keyMap.keyTyped(rl.KEY_HOME) or keyMap.keyTyped(rl.KEY_UP) then
 		self._moveCursor 0, shift
@@ -986,6 +1013,11 @@ EditField._handleArrows = function(command)
 	if keyMap.keyTyped(rl.KEY_END) or keyMap.keyTyped(rl.KEY_DOWN) then
 		self._moveCursor self.text.len, shift
 	end if
+end function
+
+EditField._handleArrows = function(command)
+	self._handleRowKeys command
+	shift = keyMap.shiftDown
 	for direction in [-1, 1]
 		key = rl.KEY_LEFT
 		if direction > 0 then key = rl.KEY_RIGHT
@@ -1005,6 +1037,7 @@ end function
 // Delete the selection; or if there is none, then whatever is next to the cursor
 // in the given direction.
 EditField._delete = function(direction, command)
+	if self.readOnly then return
 	if self.anchor == self.cursor then
 		self.anchor = self._step(self.cursor, direction, command)
 	end if
@@ -1033,13 +1066,16 @@ end function
 
 EditField.captureMouse = function
 	x = rl.GetMouseX
+	y = rl.GetMouseY
 	now = rl.GetTime
-	if self._clicks > 0 and now - self._pressTime < 0.4 and abs(x - self._pressX) < 5 then
+	if self._clicks > 0 and now - self._pressTime < 0.4 and
+	  abs(x - self._pressX) < 5 and abs(y - self._pressY) < 5 then
 		if self._clicks < 3 then self._clicks += 1
 	else
 		self._clicks = 1
 	end if
 	self._pressX = x
+	self._pressY = y
 	self._pressTime = now
 	self._dragging = false
 	self.trackingMouse = true
@@ -1051,27 +1087,22 @@ EditField._textX = function(context)
 	return self.x + context.root.x + self.padding - round(self._scrollX)
 end function
 
-// Find the character position nearest to the given X position on screen.
-EditField._positionAt = function(context, x)
-	font = context.fonts[self.font]
-	x -= self._textX(context)
-	// Do a binary search for the last position that's not to the right of x.
-	low = 0
-	high = self.text.len
-	while low < high
-		mid = ceil((low + high) / 2)
-		if font.width(self.text[:mid]) <= x then low = mid else high = mid - 1
-	end while
-	if low == self.text.len then return low
-	middle = (font.width(self.text[:low]) + font.width(self.text[:low+1])) / 2
-	return low + (x >= middle)
+// Get the X position, on screen, of the given character position.
+EditField._positionX = function(context, pos)
+	return self._textX(context) + context.fonts[self.font].width(self.text[:pos])
+end function
+
+// Find the character position nearest to the given point on screen.  (With only a
+// single line, y doesn't matter.)
+EditField._positionAt = function(context, x, y)
+	return _nearestPosition(context.fonts[self.font], self.text, x - self._textX(context))
 end function
 
 // Handle a new mouse press, if there is one.
 EditField._handlePress = function(context)
 	if not self._newPress then return
 	self._newPress = false
-	pos = self._positionAt(context, self._pressX)
+	pos = self._positionAt(context, self._pressX, self._pressY)
 	if keyMap.shiftDown then
 		self._clicks = 1
 		self._moveCursor pos, true
@@ -1080,9 +1111,14 @@ EditField._handlePress = function(context)
 	else if self._clicks == 2 then
 		self._selectWord context, pos
 	else
-		self.anchor = 0
-		self._moveCursor self.text.len, true
+		self._selectLine pos
 	end if
+end function
+
+// Select the line that was triple-clicked, given the position nearest the mouse.
+EditField._selectLine = function(pos)
+	self.anchor = 0
+	self._moveCursor self.text.len, true
 end function
 
 // Select the word that was double-clicked, given the position nearest the mouse.
@@ -1090,8 +1126,8 @@ end function
 EditField._selectWord = function(context, pos)
 	if self.text == "" then return
 	// The character under the mouse may be on either side of that position.
-	x = self._textX(context) + context.fonts[self.font].width(self.text[:pos])
-	if pos == self.text.len or (pos > 0 and self._pressX < x) then pos -= 1
+	atEnd = pos == self.text.len or self.text[pos] == char(10)
+	if pos > 0 and (atEnd or self._pressX < self._positionX(context, pos)) then pos -= 1
 	kind = _charKind(self.text[pos])
 	start = pos
 	while start > 0 and _charKind(self.text[start-1]) == kind
@@ -1116,7 +1152,7 @@ EditField._trackDrag = function(context, bounds)
 		if x > bounds.maxX then past = x - bounds.maxX
 		self._scrollX += past * 10 * rl.GetFrameTime
 		self._limitScroll context
-		self._moveCursor self._positionAt(context, x - past), true
+		self._moveCursor self._positionAt(context, x - past, 0), true
 	end if
 	if not rl.IsMouseButtonDown then self.trackingMouse = false
 end function
@@ -1148,7 +1184,10 @@ EditField.render = function(context)
 	colors = context.colors
 	borderColor = colors.fieldBorder
 	if self.hasFocus then borderColor = colors.accent
-	rl.DrawRectangle bounds.x, bounds.y, bounds.width, bounds.height, colors.fieldBackground
+	// (A read-only field has no background, so it doesn't look like a place to type.)
+	if not self.readOnly then
+		rl.DrawRectangle bounds.x, bounds.y, bounds.width, bounds.height, colors.fieldBackground
+	end if
 	rl.DrawRectangleLines bounds.x, bounds.y, bounds.width, bounds.height, borderColor
 
 	font = context.fonts[self.font]
@@ -1180,6 +1219,7 @@ end function
 // Classify a character, for finding the ends of words.  Anything beyond ASCII
 // is assumed to be a letter.
 _charKind = function(c)
+	if c == char(10) then return "line break"
 	if c == " " or c.code == 160 then return "space"
 	if c == "_" or "0" <= c <= "9" or c.lower != c.upper or c.code > 127 then return "word"
 	return "punctuation"
@@ -1195,6 +1235,389 @@ _toSingleLine = function(s)
 		if not _isControlChar(c.code) then result.push c
 	end for
 	return result.join("")
+end function
+
+// Find the position in the given string (0 to its length) that's drawn nearest to x,
+// where x is relative to the start of the string.
+_nearestPosition = function(font, s, x)
+	// Do a binary search for the last position that's not to the right of x.
+	low = 0
+	high = s.len
+	while low < high
+		mid = ceil((low + high) / 2)
+		if font.width(s[:mid]) <= x then low = mid else high = mid - 1
+	end while
+	if low == s.len then return low
+	middle = (font.width(s[:low]) + font.width(s[:low+1])) / 2
+	return low + (x >= middle)
+end function
+
+//----------------------------------------------------------------------
+// MultiLineEditField: a text edit field with any number of lines, separated by
+// char(10).  Lines too long to fit are wrapped, and a scroll bar appears when it's
+// needed.  Enter starts a new line; Escape finishes editing, but (unlike in an
+// EditField) keeps the changes, since there may be a lot of them.
+MultiLineEditField = new EditField
+MultiLineEditField.name = "MultiLineEditField"
+MultiLineEditField.wantsEnter = function
+	return not self.readOnly
+end function
+MultiLineEditField.scrollBarWidth = 14
+MultiLineEditField.wheelSpeed = 16  // how far to scroll for each unit of mouse wheel motion
+MultiLineEditField._bar = null      // our ScrollBar; see _updateLayout
+MultiLineEditField._theFont = null  // the actual Font we're using
+// How the text is broken into rows, as a list of maps with `start` and `stop` (positions
+// in the text), and `wraps`: whether the same line continues on the next row.  This is
+// valid for the text and size that follow; use _getRows to be sure it's up to date.
+MultiLineEditField._rows = null
+MultiLineEditField._rowsText = null
+MultiLineEditField._rowsSize = null
+// Where the up and down arrows try to put the cursor, relative to the start of the text
+// (so it stays in the same column, even after going through a shorter row); or null.
+MultiLineEditField._goalX = null
+MultiLineEditField._mustReveal = false  // true when we should scroll to the cursor
+
+//	Rows
+
+// Get ready to use the methods below.  Call this first on any keyboard, mouse, or
+// drawing event.
+MultiLineEditField._updateLayout = function(context)
+	self._theFont = context.fonts[self.font]
+	if self._bar == null then self._bar = new ScrollBar
+	self._bar.setXYWH self.maxX - self.scrollBarWidth, self.y, self.scrollBarWidth, self.height
+	self._getRows
+end function
+
+MultiLineEditField.rowHeight = function
+	return round(self._theFont.defaultSize * 1.3)
+end function
+
+MultiLineEditField._getRows = function
+	size = [self.width, self.height]
+	if self._rows != null and self._rowsText == self.text and self._rowsSize == size then
+		return self._rows
+	end if
+	width = self.width - self.padding * 2
+	self._rows = self._breakRows(width)
+	if self._contentHeight > self.height then
+		// Make room for the scroll bar.
+		self._rows = self._breakRows(width - self.scrollBarWidth)
+	end if
+	self._rowsText = self.text
+	self._rowsSize = size
+	self._bar.contentSize = self._contentHeight
+	self._bar.scrollTo self._bar.scroll
+	return self._rows
+end function
+
+MultiLineEditField._contentHeight = function
+	return self._rows.len * self.rowHeight + self.padding * 2
+end function
+
+MultiLineEditField._breakRows = function(maxWidth)
+	rows = []
+	lines = self.text.split(char(10))
+	if not lines then lines = [""]
+	start = 0
+	for line in lines
+		self._wrapLine rows, line, start, maxWidth
+		start += line.len + 1
+	end for
+	return rows
+end function
+
+// Add the rows for one line, given its position in the text.  This breaks it after
+// spaces where possible, or else within a word.
+MultiLineEditField._wrapLine = function(rows, line, lineStart, maxWidth)
+	font = self._theFont
+	spaceWidth = font.width(" ")
+	rowStart = 0
+	rowWidth = 0
+	pos = 0
+	for word in line.split(" ")
+		wordWidth = font.width(word)
+		if rowWidth > 0 and rowWidth + wordWidth > maxWidth then
+			rows.push {"start": lineStart + rowStart, "stop": lineStart + pos, "wraps": true}
+			rowStart = pos
+			rowWidth = 0
+		end if
+		while wordWidth > maxWidth and word.len > 1
+			count = 1
+			while font.width(word[:count+1]) <= maxWidth
+				count += 1
+			end while
+			rows.push {"start": lineStart + pos, "stop": lineStart + pos + count, "wraps": true}
+			pos += count
+			rowStart = pos
+			word = word[count:]
+			wordWidth = font.width(word)
+		end while
+		rowWidth += wordWidth + spaceWidth
+		pos += word.len + 1
+	end for
+	rows.push {"start": lineStart + rowStart, "stop": lineStart + line.len, "wraps": false}
+end function
+
+// Get the index of the row that contains the given position.  (The position where a
+// line wraps is considered the start of the second row, not the end of the first.)
+MultiLineEditField._rowIndex = function(pos)
+	rows = self._getRows
+	low = 0
+	high = rows.len - 1
+	while low < high
+		mid = ceil((low + high) / 2)
+		if rows[mid].start <= pos then low = mid else high = mid - 1
+	end while
+	return low
+end function
+
+// Get the last position that is on the given row.
+MultiLineEditField._rowEnd = function(row)
+	return row.stop - row.wraps
+end function
+
+// Get where a position appears on its row, relative to the start of the text.
+MultiLineEditField._xInRow = function(pos)
+	row = self._getRows[self._rowIndex(pos)]
+	return self._theFont.width(self.text[row.start:pos])
+end function
+
+// Find the position on the given row that's nearest to x (relative to the start of
+// the text).
+MultiLineEditField._positionInRow = function(row, x)
+	return row.start + _nearestPosition(self._theFont, self.text[row.start:self._rowEnd(row)], x)
+end function
+
+//	Keyboard
+
+MultiLineEditField.handleKeys = function(context)
+	self._updateLayout context
+	super.handleKeys context
+end function
+
+MultiLineEditField._handleEndKeys = function(context)
+	if rl.IsKeyPressed(rl.KEY_ESCAPE) then
+		context.setFocus null
+	else if keyMap.keyTyped(rl.KEY_ENTER) or keyMap.keyTyped(rl.KEY_KP_ENTER) then
+		self._insert char(10)
+	end if
+end function
+
+MultiLineEditField._moveCursor = function(pos, extendSelection=false)
+	super._moveCursor pos, extendSelection
+	self._goalX = null
+	self._mustReveal = true
+end function
+
+MultiLineEditField._handleRowKeys = function(command)
+	shift = keyMap.shiftDown
+	for direction in [-1, 1]
+		rowEndKey = rl.KEY_HOME
+		arrowKey = rl.KEY_UP
+		pageKey = rl.KEY_PAGE_UP
+		textEnd = 0
+		if direction > 0 then
+			rowEndKey = rl.KEY_END
+			arrowKey = rl.KEY_DOWN
+			pageKey = rl.KEY_PAGE_DOWN
+			textEnd = self.text.len
+		end if
+		if keyMap.keyTyped(rowEndKey) then
+			pos = textEnd
+			if not command then pos = self._endOfRow(self.cursor, direction)
+			self._moveCursor pos, shift
+		end if
+		if keyMap.keyTyped(arrowKey) then
+			if command then self._moveCursor textEnd, shift else self._moveByRows direction, shift
+		end if
+		if keyMap.keyTyped(pageKey) then
+			pageRows = mathUtil.max(1, floor(self.height / self.rowHeight) - 1)
+			self._moveByRows direction * pageRows, shift
+		end if
+	end for
+end function
+
+// Get the start (direction -1) or end (1) of the row containing the given position.
+MultiLineEditField._endOfRow = function(pos, direction)
+	row = self._getRows[self._rowIndex(pos)]
+	if direction < 0 then return row.start
+	return self._rowEnd(row)
+end function
+
+// Move the cursor up (if count is negative) or down by some number of rows; or if
+// there aren't that many, to the start or end of the text.
+MultiLineEditField._moveByRows = function(count, extendSelection)
+	pos = self.cursor
+	if not extendSelection then pos = self._selection[count > 0]
+	goalX = self._goalX
+	if goalX == null then goalX = self._xInRow(pos)
+	rows = self._getRows
+	index = self._rowIndex(pos) + count
+	if index < 0 then
+		pos = 0
+	else if index >= rows.len then
+		pos = self.text.len
+	else
+		pos = self._positionInRow(rows[index], goalX)
+	end if
+	self._moveCursor pos, extendSelection
+	self._goalX = goalX
+end function
+
+// With Command, the left and right arrows go to the end of the row.
+MultiLineEditField._step = function(pos, direction, command)
+	if command then return self._endOfRow(pos, direction)
+	return super._step(pos, direction, false)
+end function
+
+// Line breaks are kept, but tabs become spaces (since we can't draw them), and other
+// control characters are dropped.
+MultiLineEditField._cleanPaste = function(s)
+	if s == null then return ""
+	s = s.replace(char(13) + char(10), char(10)).replace(char(13), char(10))
+	s = s.replace(char(9), "    ")
+	result = []
+	for c in s
+		if c == char(10) or not _isControlChar(c.code) then result.push c
+	end for
+	return result.join("")
+end function
+
+//	Mouse
+
+MultiLineEditField._positionX = function(context, pos)
+	return self._textX(context) + self._xInRow(pos)
+end function
+
+MultiLineEditField._positionAt = function(context, x, y)
+	rows = self._getRows
+	index = floor((y - self._textY(context)) / self.rowHeight)
+	index = mathUtil.clamp(index, 0, rows.len - 1)
+	return self._positionInRow(rows[index], x - self._textX(context))
+end function
+
+// Get the Y position, on screen, of the top of the first row.
+MultiLineEditField._textY = function(context)
+	return self.y + context.root.y + self.padding - self._bar.scroll
+end function
+
+MultiLineEditField._handlePress = function(context)
+	if not self._newPress then return
+	barBounds = self._bar.relativeTo(context.root)
+	if self._bar.maxScroll > 0 and barBounds.contains(self._pressX, self._pressY) then
+		self._newPress = false
+		self._clicks = 0
+		self.trackingMouse = false
+		self._bar.captureMouse
+		return
+	end if
+	super._handlePress context
+end function
+
+MultiLineEditField._selectWord = function(context, pos)
+	row = self._getRows[self._rowIndex(pos)]
+	if row.start == row.stop then
+		self._moveCursor pos  // (a blank line)
+		return
+	end if
+	// (A press in the left margin counts as on the first character.)
+	self._pressX = mathUtil.max(self._pressX, self._textX(context))
+	super._selectWord context, pos
+end function
+
+// Select the whole line, even if it's wrapped onto several rows.
+MultiLineEditField._selectLine = function(pos)
+	start = pos
+	while start > 0 and self.text[start-1] != char(10)
+		start -= 1
+	end while
+	stop = pos
+	while stop < self.text.len and self.text[stop] != char(10)
+		stop += 1
+	end while
+	self.anchor = start
+	self._moveCursor stop, true
+end function
+
+MultiLineEditField._trackDrag = function(context, bounds)
+	x = rl.GetMouseX
+	y = rl.GetMouseY
+	if abs(x - self._pressX) > 2 or abs(y - self._pressY) > 2 then self._dragging = true
+	if self._dragging and self._clicks == 1 then
+		// Past the top or bottom, scroll; the further past it, the faster.
+		past = 0
+		if y < bounds.y then past = y - bounds.y
+		if y >= bounds.maxY then past = y - bounds.maxY + 1
+		distance = ceil(abs(past) * 10 * rl.GetFrameTime)
+		self._bar.scrollTo self._bar.scroll + sign(past) * distance
+		self._moveCursor self._positionAt(context, x, y - past), true
+		self._mustReveal = false  // (we've already scrolled as much as we want)
+	end if
+	if not rl.IsMouseButtonDown then self.trackingMouse = false
+end function
+
+// Scroll with the mouse wheel (or trackpad), if the mouse is over us.
+MultiLineEditField._trackWheel = function(context, bounds)
+	if self._bar.trackingMouse or not bounds.contains(rl.GetMousePosition) then return
+	if context.isBlocked(self) then return
+	self._bar.scrollTo self._bar.scroll - rl.GetMouseWheelMoveV.y * self.wheelSpeed
+end function
+
+//	Drawing
+
+MultiLineEditField.render = function(context)
+	bounds = self.relativeTo(context.root)
+	self._fixSelection
+	self._updateLayout context
+	self._handlePress context
+	if self.trackingMouse then self._trackDrag context, bounds
+	self._trackWheel context, bounds
+	rowHeight = self.rowHeight
+	if self.hasFocus and self._mustReveal then
+		self._bar.reveal self._rowIndex(self.cursor) * rowHeight, rowHeight + self.padding * 2
+	end if
+	self._mustReveal = false
+
+	colors = context.colors
+	if not self.readOnly then
+		rl.DrawRectangle bounds.x, bounds.y, bounds.width, bounds.height, colors.fieldBackground
+	end if
+	rl.BeginScissorMode bounds.x + 1, bounds.y + 1, bounds.width - 2, bounds.height - 2
+	font = self._theFont
+	size = font.defaultSize
+	x = self._textX(context)
+	top = self._textY(context)
+	sel = self._selection
+	hasSelection = self.hasFocus and sel[0] < sel[1]
+	rows = self._getRows
+	first = mathUtil.max(0, floor((bounds.y - top) / rowHeight))
+	last = mathUtil.min(rows.len - 1, floor((bounds.maxY - top) / rowHeight))
+	for i in range(first, last, 1)
+		row = rows[i]
+		y = top + i * rowHeight + round((rowHeight - size) / 2)
+		if hasSelection and sel[0] <= row.stop and sel[1] > row.start then
+			start = mathUtil.max(sel[0], row.start)
+			stop = mathUtil.min(sel[1], row.stop)
+			startX = round(x + font.width(self.text[row.start:start]))
+			stopX = round(x + font.width(self.text[row.start:stop]))
+			// Show it when a line break is selected, too.
+			if sel[1] > row.stop and not row.wraps then stopX += 5
+			rl.DrawRectangle startX, top + i * rowHeight, stopX - startX, rowHeight, colors.textSelection
+		end if
+		font.print self.text[row.start:row.stop], x, y, size, colors.text
+	end for
+	// (Show the cursor only when nothing is selected.)
+	if self.hasFocus and not hasSelection and (rl.GetTime - self._blinkStart) % 1 < 0.5 then
+		// (Spaces at the end of a row may go past the edge, but keep the cursor in view.)
+		cursorX = mathUtil.min(round(x + self._xInRow(self.cursor)), bounds.maxX - 2)
+		rl.DrawRectangle cursorX, top + self._rowIndex(self.cursor) * rowHeight, 1, rowHeight, colors.text
+	end if
+	rl.EndScissorMode
+
+	if self._bar.maxScroll > 0 then self._bar.render context else self._bar.trackingMouse = false
+	borderColor = colors.fieldBorder
+	if self.hasFocus then borderColor = colors.accent
+	rl.DrawRectangleLines bounds.x, bounds.y, bounds.width, bounds.height, borderColor
 end function
 
 //----------------------------------------------------------------------
@@ -1697,9 +2120,11 @@ Dialog.track = function(context, mouse)
 end function
 
 Dialog.handleKeys = function(context)
+	enter = rl.IsKeyPressed(rl.KEY_ENTER) or rl.IsKeyPressed(rl.KEY_KP_ENTER)
+	if context.focus != null and context.focus.wantsEnter then enter = false
 	if rl.IsKeyPressed(rl.KEY_ESCAPE) then
 		self.finish false
-	else if rl.IsKeyPressed(rl.KEY_ENTER) or rl.IsKeyPressed(rl.KEY_KP_ENTER) then
+	else if enter then
 		self.finish true
 	else if context.focus != null then
 		context.focus.handleKeys context
@@ -1807,6 +2232,7 @@ controlClasses = {
 	"ScrollBar": ScrollBar,
 	"ListBox": ListBox,
 	"EditField": EditField,
+	"MultiLineEditField": MultiLineEditField,
 	"ToggleSwitch": ToggleSwitch,
 	"Spinner": Spinner,
 }
