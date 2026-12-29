@@ -522,21 +522,42 @@ PushButton.captureMouse = function
 end function
 
 //----------------------------------------------------------------------
+// FlatButton: a plain rectangular button, of any size, with a small caption.  It can
+// also be drawn as selected, for use in a row of buttons that are different choices.
+FlatButton = new PushButton
+FlatButton.name = "FlatButton"
+FlatButton.font = "SmallSystem"
+FlatButton.selected = false   // a value, or a function that returns one
+
+FlatButton.render = function(context)
+	r = self.relativeTo(context.root)
+	colors = context.colors
+	pressed = self._trackPress(r)
+	backColor = colors.panelHeader
+	if self.selected then backColor = colors.accent
+	if pressed then backColor = colors.textSelection
+	faceColor = colors.text
+	if not self.enabled then faceColor = colors.disabledText
+	rl.DrawRectangle r.x, r.y, r.width, r.height, backColor
+	rl.DrawRectangleLines r.x, r.y, r.width, r.height, colors.fieldBorder
+	self.drawFace context, r, faceColor
+end function
+
+// Draw what's on the button.  Subclasses can override this.
+FlatButton.drawFace = function(context, r, color)
+	font = context.fonts[self.font]
+	font.printCentered self.caption, round(r.centerX), round(r.centerY - font.defaultSize / 2),
+	  null, color
+end function
+
+//----------------------------------------------------------------------
 // IconButton: a small, flat button that shows an icon (see drawIcon).
-IconButton = new PushButton
+IconButton = new FlatButton
 IconButton.name = "IconButton"
 IconButton.icon = "up"
 
-IconButton.render = function(context)
-	r = self.relativeTo(context.root)
-	colors = context.colors
-	backColor = colors.panelHeader
-	if self._trackPress(r) then backColor = colors.textSelection
-	iconColor = colors.text
-	if not self.enabled then iconColor = colors.disabledText
-	rl.DrawRectangle r.x, r.y, r.width, r.height, backColor
-	rl.DrawRectangleLines r.x, r.y, r.width, r.height, colors.fieldBorder
-	drawIcon self.icon, r.centerX, r.centerY, iconColor
+IconButton.drawFace = function(context, r, color)
+	drawIcon self.icon, r.centerX, r.centerY, color
 end function
 
 // Draw a simple icon, about 14 units wide, centered at the given position:
@@ -2227,6 +2248,7 @@ controlClasses = {
 	"Panel": Panel,
 	"MenuBar": MenuBar,
 	"PushButton": PushButton,
+	"FlatButton": FlatButton,
 	"IconButton": IconButton,
 	"StaticText": StaticText,
 	"ScrollBar": ScrollBar,
